@@ -1,0 +1,157 @@
+"""Rank the method pairs that can race on a shared ``this + offset`` member.
+
+This is the COMRace artifact: given a coclass that can run concurrently in the
+MTA (see :mod:`.apartment`), find the pairs of methods that touch the same
+member offset where at least one side performs an unprotected write (see
+:mod:`.locks`), so two MTA threads calling them can lose an update or read torn
+state.
+
+A pair can be two different methods or one method paired with itself (the same
+method invoked on two threads at once).  Severity ranks write-write conflicts
+and read-modify-write lost updates above a read racing a write.  Work is
+bounded: the number of methods considered per offset and the total pairs
+emitted are capped, and any cap reports "at least N" rather than dropping data
+silently.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Dict, List, Tuple
+
+from .apartment import Apartment
+from .model import Coclass
+from .rmw import OffsetUse, method_offset_use
+
+__all__ = (
+    "MAX_ACCESSORS_PER_OFFSET",
+    "MAX_PAIRS",
+    "RacePair",
+    "SEVERITY_HIGH",
+    "SEVERITY_LOW",
+    "SEVERITY_MEDIUM",
+    "RankedPairs",
+    "rank_pairs",
+)
+
+SEVERITY_HIGH = "high"
+SEVERITY_MEDIUM = "medium"
+SEVERITY_LOW = "low"
+_SEVERITY_RANK = MappingProxyType({SEVERITY_HIGH: 0, SEVERITY_MEDIUM: 1, SEVERITY_LOW: 2})
+
+MAX_ACCESSORS_PER_OFFSET = 1024
+"""Most methods considered for one offset before the rest are noted and skipped."""
+MAX_PAIRS = 20000
+"""Most ranked pairs emitted before the rest are noted and skipped."""
+
+
+@dataclass(frozen=True)
+class RacePair:
+    """A ranked thread-unsafe method pair on one shared member offset."""
+
+    method_a: str
+    method_b: str
+    offset: int
+    reflexive: bool
+    severity: str
+    access_kind: str
+    rmw: bool
+    rationale: str
+
+    @property
+    def sort_key(self) -> Tuple:
+        return (_SEVERITY_RANK.get(self.severity, 9), self.offset, self.method_a, self.method_b)
+
+
+@dataclass(frozen=True)
+class RankedPairs:
+    """The ranked pairs and any note about capped work."""
+
+    pairs: Tuple[RacePair, ...]
+    warnings: Tuple[str, ...]
+
+
+def _pair(name_a: str, use_a: OffsetUse, name_b: str, use_b: OffsetUse, offset: int) -> RacePair:
+    both_store = use_a.has_store and use_b.has_store
+    both_unprotected = use_a.has_unprotected_store and use_b.has_unprotected_store
+    rmw = use_a.has_unprotected_rmw or use_b.has_unprotected_rmw
+    if both_store:
+        kind = "write-write"
+        severity = SEVERITY_HIGH
+    else:
+        kind = "read-write"
+        severity = SEVERITY_HIGH if rmw else SEVERITY_MEDIUM
+    # Exactly one endpoint of a pair is guaranteed to be an unprotected writer;
+    # the partner may be a lock-dominated write, so only call both unsynchronised
+    # when both stores are in fact unprotected.
+    if rmw:
+        detail = "unsynchronised read-modify-write can lose an update"
+    elif both_store:
+        detail = (
+            "two unsynchronised writers can corrupt the member" if both_unprotected
+            else "an unsynchronised writer races a concurrent write and can corrupt the member"
+        )
+    else:
+        detail = "an unsynchronised writer can tear a concurrent read"
+    rationale = f"{name_a} and {name_b} race on this+{offset:#x}: {detail}"
+    return RacePair(name_a, name_b, offset, False, severity, kind, rmw, rationale)
+
+
+def _reflexive(name: str, use: OffsetUse, offset: int) -> RacePair:
+    rmw = use.has_unprotected_rmw
+    detail = "unsynchronised read-modify-write can lose an update" if rmw else (
+        "two concurrent writers can corrupt the member"
+    )
+    rationale = f"{name} racing against itself on this+{offset:#x}: {detail}"
+    return RacePair(name, name, offset, True, SEVERITY_HIGH, "write-write", rmw, rationale)
+
+
+def rank_pairs(coclass: Coclass, apartment: Apartment) -> RankedPairs:
+    """Rank the racing method pairs of ``coclass`` under ``apartment``.
+
+    Returns no pairs when the apartment model serialises the object (no MTA
+    race is possible); otherwise the conflicting pairs, most severe first.
+    """
+    if not apartment.concurrent:
+        return RankedPairs((), ())
+    uses = [(method.name, method_offset_use(method)) for method in coclass.methods]
+    by_offset: Dict[int, List[Tuple[int, OffsetUse]]] = {}
+    for index, (_, use_map) in enumerate(uses):
+        for offset, use in use_map.items():
+            by_offset.setdefault(offset, []).append((index, use))
+    warnings: List[str] = []
+    pairs: List[RacePair] = []
+    capped = False
+    for offset in sorted(by_offset):
+        accessors = by_offset[offset]
+        if len(accessors) > MAX_ACCESSORS_PER_OFFSET:
+            warnings.append(
+                f"offset {offset:#x}: considered {MAX_ACCESSORS_PER_OFFSET} of at least {len(accessors)} methods"
+            )
+            accessors = accessors[:MAX_ACCESSORS_PER_OFFSET]
+        writers = [(index, use) for index, use in accessors if use.has_unprotected_store]
+        seen = set()
+        for wi, w_use in writers:
+            # The same method on two MTA threads is itself a race when it writes unsynchronised.
+            if (wi, wi) not in seen:
+                seen.add((wi, wi))
+                pairs.append(_reflexive(uses[wi][0], w_use, offset))
+            for ai, a_use in accessors:
+                if ai == wi:
+                    continue
+                key = (min(wi, ai), max(wi, ai))
+                if key in seen:
+                    continue
+                seen.add(key)
+                first, second = key
+                pairs.append(_pair(uses[first][0], uses[first][1][offset], uses[second][0], uses[second][1][offset], offset))
+            if len(pairs) >= MAX_PAIRS:
+                capped = True
+                break
+        if capped:
+            break
+    if capped:
+        warnings.append(f"emitted the first {MAX_PAIRS} pairs; at least {MAX_PAIRS + 1} racing pairs exist")
+    pairs.sort(key=lambda pair: pair.sort_key)
+    return RankedPairs(tuple(pairs), tuple(warnings))

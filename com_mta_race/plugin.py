@@ -1,0 +1,246 @@
+"""Binary Ninja registration for the COM MTA Shared-State Race Finder.
+
+Two commands drive the same analysis:
+
+* **Find MTA Shared-State Races...** scans every candidate coclass in the view.
+* **Find MTA Races for This Coclass...** is a function command: it analyses the
+  coclass of the ``this`` pointer of the function under the cursor.
+
+Both ask which apartment (ThreadingModel) to assume, defaulting to the setting,
+because the registered model is not always recoverable from a stripped binary;
+on the orchestrator path the research workflow supplies the registered value.
+:func:`register` is idempotent; the package entry point calls it once.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import traceback
+from typing import Any, Callable, List, Optional, Tuple
+
+import binaryninja as bn
+
+from . import bn_adapter as adapter
+from .core.errors import ComMtaRaceError
+
+__all__ = ["COMMANDS", "MENU", "SETTINGS", "cmd_scan_function", "cmd_scan_view", "register"]
+
+TITLE = "COM MTA Race Finder"
+MENU = "COM MTA Race Finder\\"
+SETTINGS_GROUP = "com_mta_race"
+SETTING_MODEL = "com_mta_race.defaultThreadingModel"
+MODEL_CHOICES: Tuple[str, ...] = ("Both", "Free", "Neutral", "Apartment", "Main", "Unknown")
+_IGNORED_SCOPES = ["SettingsProjectScope", "SettingsResourceScope"]
+
+SETTINGS: Tuple[Tuple[str, dict], ...] = (
+    (
+        SETTING_MODEL,
+        {
+            "title": "Assumed ThreadingModel",
+            "type": "string",
+            "default": "Both",
+            "enum": list(MODEL_CHOICES),
+            "enumDescriptions": [
+                "Both: runs in the caller's apartment, so reachable from the MTA (default).",
+                "Free: runs in the MTA.",
+                "Neutral: the neutral apartment, entered by any thread.",
+                "Apartment: single-threaded apartment, which COM serialises.",
+                "Main: the main single-threaded apartment, which COM serialises.",
+                "Unknown: treat the model as unknown and report conservatively.",
+            ],
+            "description": "The apartment model to assume for a coclass when its registered ThreadingModel is "
+            "not supplied. Both, Free and Neutral can race in the MTA; Apartment and Main are serialised.",
+            "ignore": _IGNORED_SCOPES,
+        },
+    ),
+)
+
+_REGISTERED = False
+
+
+def _ui() -> bool:
+    try:
+        return bool(bn.core_ui_enabled())
+    except Exception:
+        return False
+
+
+def _message(text: str, icon: Any = None) -> None:
+    adapter.log_info(text) if icon is None else adapter.log_error(text)
+    if _ui():
+        try:
+            bn.show_message_box(
+                TITLE, text, bn.MessageBoxButtonSet.OKButtonSet,
+                icon if icon is not None else bn.MessageBoxIcon.InformationIcon,
+            )
+        except Exception:
+            adapter.log_error(f"could not show a message box:\n{traceback.format_exc()}")
+
+
+def _error(text: str) -> None:
+    _message(text, bn.MessageBoxIcon.ErrorIcon)
+
+
+def _show(bv: Any, title: str, markdown: str) -> None:
+    if _ui():
+        try:
+            bv.show_markdown_report(title, markdown, markdown)
+            return
+        except Exception:
+            adapter.log_error(f"could not show a report:\n{traceback.format_exc()}")
+    adapter.log_info(markdown)
+
+
+def _model_default() -> str:
+    try:
+        value = bn.Settings().get_string(SETTING_MODEL)
+    except Exception:
+        value = ""
+    return value if value in MODEL_CHOICES else "Both"
+
+
+def _choose_model() -> Optional[str]:
+    """Ask which ThreadingModel to assume; without a UI, use the default setting."""
+    default = _model_default()
+    if not _ui():
+        return default
+    try:
+        index = bn.get_choice_input(
+            "Assume which ThreadingModel for the coclasses?", TITLE, list(MODEL_CHOICES)
+        )
+    except Exception:
+        return default
+    if index is None:
+        return None
+    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(MODEL_CHOICES):
+        return default
+    return MODEL_CHOICES[index]
+
+
+def _combined_report(reports: List[Any], scope: str) -> str:
+    racing = [report for report in reports if report.pairs]
+    lines = [
+        f"# COM MTA shared-state races: {scope}",
+        "",
+        f"Analysed {len(reports)} coclass(es); {len(racing)} have racing method pairs.",
+        "",
+    ]
+    for report in reports:
+        lines.append(report.markdown())
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _run(bv: Any, scope: str, reports: List[Any]) -> None:
+    if not reports:
+        _message(f"No candidate coclasses found in {scope} (no method takes a this pointer as its first argument).")
+        return
+    for report in reports:
+        adapter.log_info(report.plaintext())
+    _show(bv, f"{TITLE}: {scope}", _combined_report(reports, scope))
+
+
+def cmd_scan_view(bv: Any) -> Optional[List[Any]]:
+    """Scan every candidate coclass in the view for MTA shared-state races."""
+    model = _choose_model()
+    if model is None:
+        return None
+    reports = adapter.analyze_view(bv, model)
+    _run(bv, "whole view", reports)
+    return reports
+
+
+def cmd_scan_function(bv: Any, func: Any) -> Optional[List[Any]]:
+    """Analyse the coclass of the function under the cursor."""
+    found = adapter.coclass_of(func)
+    if found is None:
+        _message("This function does not take a this pointer as its first argument, so it names no coclass.")
+        return None
+    coclass = found[0]
+    model = _choose_model()
+    if model is None:
+        return None
+    reports = [report for report in adapter.analyze_view(bv, model) if report.coclass == coclass]
+    _run(bv, f"coclass {coclass}", reports)
+    return reports
+
+
+def _guarded(title: str, action: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(action)
+    def wrapper(*args: Any) -> Any:
+        try:
+            return action(*args)
+        except ComMtaRaceError as exc:
+            _error(f"{title}: {exc}")
+        except Exception as exc:
+            adapter.log_error(f"{title} failed unexpectedly:\n{traceback.format_exc()}")
+            _error(f"{title} failed unexpectedly: {exc}")
+        return None
+
+    return wrapper
+
+
+def _guard(predicate: Callable[..., bool]) -> Callable[..., bool]:
+    @functools.wraps(predicate)
+    def wrapper(*args: Any) -> bool:
+        try:
+            return bool(predicate(*args))
+        except Exception:
+            return False
+
+    return wrapper
+
+
+@_guard
+def _valid_view(bv: Any) -> bool:
+    return bv is not None
+
+
+@_guard
+def _valid_function(bv: Any, func: Any) -> bool:
+    return bv is not None and func is not None and isinstance(getattr(func, "start", None), int)
+
+
+#: ``(context, menu path, description, action, is_valid)`` for every command, in menu order.
+COMMANDS: Tuple[Tuple[str, str, str, Callable[..., Any], Callable[..., bool]], ...] = (
+    (
+        "view",
+        MENU + "Find MTA Shared-State Races...",
+        "Rank the thread-unsafe method pairs of every COM coclass in this binary",
+        cmd_scan_view,
+        _valid_view,
+    ),
+    (
+        "function",
+        MENU + "Find MTA Races for This Coclass...",
+        "Rank the thread-unsafe method pairs of the coclass this function belongs to",
+        cmd_scan_function,
+        _valid_function,
+    ),
+)
+
+_REGISTRARS = {"view": "register", "function": "register_for_function"}
+
+
+def _register_settings() -> None:
+    settings = bn.Settings()
+    settings.register_group(SETTINGS_GROUP, TITLE)
+    for key, properties in SETTINGS:
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
+            adapter.log_warn(f"could not register the setting {key}")
+
+
+def register() -> bool:
+    """Register the settings and commands once; later calls do nothing and return False."""
+    global _REGISTERED
+    if _REGISTERED:
+        return False
+    _REGISTERED = True
+    try:
+        _register_settings()
+    except Exception as exc:
+        adapter.log_warn(f"settings unavailable, using defaults: {exc}")
+    for context, name, description, action, is_valid in COMMANDS:
+        getattr(bn.PluginCommand, _REGISTRARS[context])(name, description, _guarded(name, action), is_valid)
+    return True

@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "COM MTA Shared-State Race Finder",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Rank thread-unsafe method pairs of a COM coclass",
+  "longdescription": "Finds the COM coclass methods that can race on shared object state when the object runs in the multithreaded apartment (MTA). It keys the analysis to the registered ThreadingModel and ranks the method pairs that touch the same this+offset member with an unsynchronised read-modify-write.\n\n## Features\n\n- Gates on the apartment model: Both, Free and Neutral coclasses can run on MTA threads concurrently, while Apartment and Main coclasses are serialised by COM and are not reported as MTA races.\n- Discriminates loads from stores over the supplied High Level IL member accesses and flags a read followed by a write to the same this+offset (the read-modify-write the race needs).\n- Clears a write that an EnterCriticalSection, AcquireSRWLock* or interlocked operation dominates, and still catches a method that locks one field but writes another unlocked.\n- Ranks the conflicting method pairs on the same coclass, including a method racing against itself on two threads, with a severity for write-write, read-write and lost-update conflicts.\n\n## Usage\n\nRun the commands in `Plugins > COM MTA Race Finder`: Find MTA Shared-State Races... scans every candidate coclass in the binary, and Find MTA Races for This Coclass... analyses the coclass of the function under the cursor. Both ask which ThreadingModel to assume (default from the setting `com_mta_race.defaultThreadingModel`) and show a ranked report. The pure core is also driven headless from supplied analysis data.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
