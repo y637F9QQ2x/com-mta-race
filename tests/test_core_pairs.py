@@ -118,3 +118,54 @@ def test_race_pair_sort_key():
     a = _m("A", MemberAccess(8, OP_STORE, seq=0))
     ranked = rank_pairs(_coclass(a), CONCURRENT)
     assert ranked.pairs[0].sort_key[0] == 0
+
+
+def test_pair_cap_equal_to_the_exact_count_gives_no_warning(monkeypatch):
+    # Regression: the cap used to report "at least N+1" when exactly N pairs existed.
+    a = _m("A", MemberAccess(8, OP_STORE, seq=0))
+    b = _m("B", MemberAccess(8, OP_STORE, seq=0))
+    exact = len(rank_pairs(_coclass(a, b), CONCURRENT).pairs)
+    assert exact == 3
+    monkeypatch.setattr(pairs_module, "MAX_PAIRS", exact)
+    ranked = rank_pairs(_coclass(a, b), CONCURRENT)
+    assert len(ranked.pairs) == exact
+    assert ranked.warnings == ()
+
+
+def test_pair_cap_never_overshoots(monkeypatch):
+    # Regression: the cap was checked only after a writer's inner loop.
+    monkeypatch.setattr(pairs_module, "MAX_PAIRS", 5)
+    methods = [_m(f"M{i}", MemberAccess(8, OP_STORE, seq=0)) for i in range(10)]
+    ranked = rank_pairs(_coclass(*methods), CONCURRENT)
+    assert len(ranked.pairs) == 5
+    assert ranked.warnings == ("emitted the 5 most severe pairs; at least 6 racing pairs exist",)
+
+
+def test_pair_cap_drops_medium_pairs_before_high_ones(monkeypatch):
+    # Regression: truncation followed offset order, so medium pairs at a low
+    # offset survived while high pairs at a higher offset were dropped.
+    low_writer = _m("W", MemberAccess(8, OP_STORE, seq=0))
+    readers = [_m(f"R{i}", MemberAccess(8, OP_LOAD, seq=0)) for i in range(4)]
+    high_a = _m("H1", MemberAccess(0x40, OP_STORE, seq=0))
+    high_b = _m("H2", MemberAccess(0x40, OP_STORE, seq=0))
+    coclass = _coclass(low_writer, *readers, high_a, high_b)
+    full = rank_pairs(coclass, CONCURRENT).pairs
+    high_count = sum(1 for p in full if p.severity == SEVERITY_HIGH)
+    assert high_count == 4 and len(full) == 8  # W self, H1 self, H2 self, H1-H2; four W-R medium
+    monkeypatch.setattr(pairs_module, "MAX_PAIRS", high_count)
+    ranked = rank_pairs(coclass, CONCURRENT)
+    assert [p.severity for p in ranked.pairs] == [SEVERITY_HIGH] * high_count
+    assert any(p.offset == 0x40 and not p.reflexive for p in ranked.pairs)
+    assert any("at least" in w for w in ranked.warnings)
+
+
+def test_two_pass_ranking_matches_every_conflicting_pair():
+    a = _m("A", MemberAccess(8, OP_LOAD, seq=0), MemberAccess(8, OP_STORE, seq=1))  # RMW writer
+    b = _m("B", MemberAccess(8, OP_STORE, seq=0))  # plain writer
+    c = _m("C", MemberAccess(8, OP_LOAD, seq=0))  # reader
+    d = _m("D", MemberAccess(8, OP_STORE, seq=0, dominated_by_lock=True))  # protected writer
+    ranked = rank_pairs(_coclass(a, b, c, d), CONCURRENT)
+    keys = sorted((p.method_a, p.method_b) for p in ranked.pairs)
+    assert keys == sorted([("A", "A"), ("B", "B"), ("A", "B"), ("A", "C"), ("A", "D"), ("B", "C"), ("B", "D")])
+    severity = {(p.method_a, p.method_b): p.severity for p in ranked.pairs}
+    assert severity[("A", "C")] == SEVERITY_HIGH and severity[("B", "C")] == SEVERITY_MEDIUM

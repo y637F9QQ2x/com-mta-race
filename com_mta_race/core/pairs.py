@@ -11,7 +11,8 @@ method invoked on two threads at once).  Severity ranks write-write conflicts
 and read-modify-write lost updates above a read racing a write.  Work is
 bounded: the number of methods considered per offset and the total pairs
 emitted are capped, and any cap reports "at least N" rather than dropping data
-silently.
+silently.  High-severity pairs are collected before medium ones, so the pair
+cap drops the least severe pairs first.
 """
 
 from __future__ import annotations
@@ -107,6 +108,24 @@ def _reflexive(name: str, use: OffsetUse, offset: int) -> RacePair:
     return RacePair(name, name, offset, True, SEVERITY_HIGH, "write-write", rmw, rationale)
 
 
+class _Collector:
+    """The pairs emitted so far, refusing more once :data:`MAX_PAIRS` are held."""
+
+    __slots__ = ("pairs", "capped")
+
+    def __init__(self) -> None:
+        self.pairs: List[RacePair] = []
+        self.capped = False
+
+    def add(self, pair_factory) -> bool:
+        """Append one pair unless the cap is full; a pair refused at the cap marks the result capped."""
+        if len(self.pairs) >= MAX_PAIRS:
+            self.capped = True
+            return False
+        self.pairs.append(pair_factory())
+        return True
+
+
 def rank_pairs(coclass: Coclass, apartment: Apartment) -> RankedPairs:
     """Rank the racing method pairs of ``coclass`` under ``apartment``.
 
@@ -121,8 +140,7 @@ def rank_pairs(coclass: Coclass, apartment: Apartment) -> RankedPairs:
         for offset, use in use_map.items():
             by_offset.setdefault(offset, []).append((index, use))
     warnings: List[str] = []
-    pairs: List[RacePair] = []
-    capped = False
+    groups = []
     for offset in sorted(by_offset):
         accessors = by_offset[offset]
         if len(accessors) > MAX_ACCESSORS_PER_OFFSET:
@@ -131,13 +149,32 @@ def rank_pairs(coclass: Coclass, apartment: Apartment) -> RankedPairs:
             )
             accessors = accessors[:MAX_ACCESSORS_PER_OFFSET]
         writers = [(index, use) for index, use in accessors if use.has_unprotected_store]
+        if writers:
+            storers = [(index, use) for index, use in accessors if use.has_store]
+            readers = [(index, use) for index, use in accessors if not use.has_store]
+            groups.append((offset, accessors, writers, storers, readers))
+    collected = _Collector()
+    emit = collected.add
+
+    # Pass 1 emits every high-severity pair (reflexive writers, writer against a
+    # store, and an RMW writer against anything); pass 2 emits the medium
+    # read-write pairs (a plain writer against a pure reader).  Every pair
+    # enumerated is emitted, so the cap bounds the work, and a cap drops the
+    # least severe pairs first.
+    for offset, accessors, writers, storers, _ in groups:
+        if collected.capped:
+            break
         seen = set()
         for wi, w_use in writers:
+            if collected.capped:
+                break
             # The same method on two MTA threads is itself a race when it writes unsynchronised.
             if (wi, wi) not in seen:
                 seen.add((wi, wi))
-                pairs.append(_reflexive(uses[wi][0], w_use, offset))
-            for ai, a_use in accessors:
+                if not emit(lambda wi=wi, w_use=w_use: _reflexive(uses[wi][0], w_use, offset)):
+                    break
+            partners = accessors if w_use.has_unprotected_rmw else storers
+            for ai, _ in partners:
                 if ai == wi:
                     continue
                 key = (min(wi, ai), max(wi, ai))
@@ -145,13 +182,26 @@ def rank_pairs(coclass: Coclass, apartment: Apartment) -> RankedPairs:
                     continue
                 seen.add(key)
                 first, second = key
-                pairs.append(_pair(uses[first][0], uses[first][1][offset], uses[second][0], uses[second][1][offset], offset))
-            if len(pairs) >= MAX_PAIRS:
-                capped = True
-                break
-        if capped:
+                if not emit(lambda first=first, second=second: _pair(
+                        uses[first][0], uses[first][1][offset], uses[second][0], uses[second][1][offset], offset)):
+                    break
+    for offset, _, writers, _, readers in groups:
+        if collected.capped:
             break
-    if capped:
-        warnings.append(f"emitted the first {MAX_PAIRS} pairs; at least {MAX_PAIRS + 1} racing pairs exist")
+        for wi, w_use in writers:
+            if collected.capped:
+                break
+            if w_use.has_unprotected_rmw:
+                continue  # already paired with every reader in pass 1
+            for ai, _ in readers:
+                first, second = min(wi, ai), max(wi, ai)
+                if not emit(lambda first=first, second=second: _pair(
+                        uses[first][0], uses[first][1][offset], uses[second][0], uses[second][1][offset], offset)):
+                    break
+    pairs = collected.pairs
+    if collected.capped:
+        warnings.append(
+            f"emitted the {MAX_PAIRS} most severe pairs; at least {MAX_PAIRS + 1} racing pairs exist"
+        )
     pairs.sort(key=lambda pair: pair.sort_key)
     return RankedPairs(tuple(pairs), tuple(warnings))

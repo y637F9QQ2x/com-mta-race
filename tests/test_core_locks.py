@@ -8,6 +8,7 @@ from com_mta_race.core.locks import (
     SRW_LOCK,
     WAIT,
     classify_lock,
+    is_acquiring_lock,
     is_protected,
     lock_category,
 )
@@ -62,3 +63,34 @@ def test_is_protected_named_recognised_lock():
 
 def test_is_protected_named_unrecognised_lock_does_not_count():
     assert is_protected(MemberAccess(0, OP_STORE, dominated_by_lock=True, lock="SomeHelper")) is False
+
+
+@pytest.mark.parametrize("name", [
+    "LeaveCriticalSection", "__imp_LeaveCriticalSection", "InitializeCriticalSection",
+    "InitializeCriticalSectionEx", "InitializeCriticalSectionAndSpinCount", "DeleteCriticalSection",
+    "ReleaseSRWLockExclusive", "ReleaseSRWLockShared", "InitializeSRWLock",
+    "AcquireSRWLockShared", "TryAcquireSRWLockShared", "RtlAcquireSRWLockShared",
+    "_InterlockedIncrement", "InterlockedExchange",
+])
+def test_non_acquiring_named_lock_does_not_protect_a_store(name):
+    # Regression: release/init/delete calls, shared-mode SRW and interlocked
+    # names used to count as a dominating lock by substring.
+    access = MemberAccess(0, OP_STORE, dominated_by_lock=True, lock=name)
+    assert is_acquiring_lock(name) is False
+    assert is_protected(access) is False
+
+
+@pytest.mark.parametrize("name", [
+    "EnterCriticalSection", "TryEnterCriticalSection", "__imp_EnterCriticalSection", "RtlEnterCriticalSection",
+    "AcquireSRWLockExclusive", "TryAcquireSRWLockExclusive", "RtlAcquireSRWLockExclusive",
+    "WaitForSingleObject", "WaitForMultipleObjectsEx",
+])
+def test_acquiring_named_lock_protects_a_store(name):
+    assert is_acquiring_lock(name) is True
+    assert is_protected(MemberAccess(0, OP_STORE, dominated_by_lock=True, lock=name)) is True
+
+
+def test_is_acquiring_lock_rejects_non_strings_and_empty():
+    assert is_acquiring_lock("") is False
+    assert is_acquiring_lock(None) is False  # type: ignore[arg-type]
+    assert is_acquiring_lock("CriticalSectionHelper") is False

@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import binaryninja as bn
 
 from .core.locks import ATOMIC, CRITICAL_SECTION, SRW_LOCK, classify_lock
-from .core.model import MAX_MEMBERS_PER_METHOD, MAX_METHODS, OP_LOAD, OP_STORE
+from .core.model import MAX_MEMBERS_PER_METHOD, MAX_METHODS, MAX_OFFSET, OP_LOAD, OP_STORE
 from .core.report import Report, analyze
 
 __all__ = [
@@ -51,12 +51,16 @@ MAX_NODES_PER_METHOD = 200_000
 """Most High Level IL nodes walked for one method before the walk stops."""
 
 _FIELD_OPS = frozenset({"DEREF_FIELD", "STRUCT_FIELD", "DEREF_FIELD_SSA"})
+_DEREF_OPS = frozenset({"DEREF", "DEREF_SSA"})
+_INDEX_OPS = frozenset({"ARRAY_INDEX", "ARRAY_INDEX_SSA"})
+_OFFSET_CONST_OPS = frozenset({"CONST", "CONST_PTR"})
 _VAR_OPS = frozenset({"VAR", "VAR_SSA", "VAR_SSA_PARTIAL"})
 _CALL_OPS = frozenset({"CALL", "TAILCALL", "CALL_SSA", "SYSCALL", "SYSCALL_SSA"})
 _ASSIGN_OPS = frozenset({"ASSIGN", "VAR_INIT", "VAR_INIT_SSA", "ASSIGN_MEM_SSA", "ASSIGN_UNPACK", "ASSIGN_UNPACK_MEM_SSA"})
 _CONST_OPS = frozenset({"CONST", "CONST_PTR", "IMPORT", "EXTERN_PTR"})
 
 StopCheck = Optional[Callable[[], Any]]
+Progress = Optional[Callable[[int, int], Any]]
 
 
 def log_info(text: str) -> None:
@@ -184,7 +188,6 @@ class _Walk:
     depth: int = 0
     seq: int = 0
     nodes: int = 0
-    atomic_offsets: set = field(default_factory=set)
     truncated: bool = False
 
     def record(self, offset: int, is_store: bool, atomic: bool) -> None:
@@ -201,21 +204,48 @@ class _Walk:
         self.seq += 1
 
 
-def _interlocked_offsets(expr: Any, identity: Tuple[int, int, int]) -> List[int]:
-    """Offsets of ``this`` members passed (directly or by address) to an interlocked call."""
-    found: List[int] = []
-    params = _safe(lambda: list(expr.params), []) or []
-    stack = [param for param in params if _is_expr(param)]
-    seen = 0
-    while stack and seen < 256:
-        node = stack.pop()
-        seen += 1
-        if _op(node) in _FIELD_OPS:
-            offset = _safe(lambda node=node: node.offset)
-            if _is_int(offset) and _base_is(_safe(lambda node=node: node.src), identity):
-                found.append(offset)
-        stack.extend(child for _, child in _child_exprs(node))
-    return found
+def _const_offset(expr: Any) -> Optional[int]:
+    """The non-negative integer value of a constant expression, or None."""
+    if not _is_expr(expr) or _op(expr) not in _OFFSET_CONST_OPS:
+        return None
+    value = _safe(lambda: expr.constant)
+    return value if _is_int(value) and 0 <= value <= MAX_OFFSET else None
+
+
+def _this_offset(expr: Any, op: str, identity: Tuple[int, int, int]) -> Optional[int]:
+    """The ``this`` member offset that ``expr`` accesses, or None when it is not a member access.
+
+    Typed ``this`` gives ``this->field`` (DEREF_FIELD / STRUCT_FIELD); an untyped
+    ``this`` (``void*``, ``int64_t*``) gives ``*this``, ``*(this + CONST)`` and
+    ``this[CONST]`` (scaled by the element size), which are recognised too.
+    """
+    if op in _FIELD_OPS:
+        offset = _safe(lambda: expr.offset)
+        if _is_int(offset) and _base_is(_safe(lambda: expr.src), identity):
+            return offset
+        return None
+    if op in _DEREF_OPS:
+        src = _safe(lambda: expr.src)
+        if _base_is(src, identity):
+            return 0
+        if not _is_expr(src) or _op(src) != "ADD":
+            return None
+        left, right = _safe(lambda: src.left), _safe(lambda: src.right)
+        if _base_is(left, identity):
+            return _const_offset(right)
+        if _base_is(right, identity):
+            return _const_offset(left)
+        return None
+    if op in _INDEX_OPS:
+        if not _base_is(_safe(lambda: expr.src), identity):
+            return None
+        index = _const_offset(_safe(lambda: expr.index))
+        size = _safe(lambda: expr.size)
+        if index is None or not _is_int(size) or size <= 0:
+            return None
+        offset = index * size
+        return offset if offset <= MAX_OFFSET else None
+    return None
 
 
 def _roots(func: Any) -> List[Any]:
@@ -236,19 +266,28 @@ def _roots(func: Any) -> List[Any]:
 
 
 def method_members(bv: Any, func: Any, identity: Tuple[int, int, int]) -> Tuple[List[Dict[str, Any]], bool]:
-    """The ``this`` member accesses of ``func``, and whether the walk was cut short."""
+    """The ``this`` member accesses of ``func``, and whether the walk was cut short.
+
+    Each node is visited with its parent operation and whether it lies inside
+    the parameters of an interlocked call.  Only member accesses inside that
+    call's parameters are atomic; a later plain access to the same offset is
+    not.  Taking a member's address (``&this->field``) reads no memory, so it is
+    not recorded, except as the target of an interlocked call, which writes the
+    member atomically.
+    """
     walk = _Walk(bv, identity)
     for root in _roots(func):
-        stack: List[Tuple[Any, str]] = [(root, "")]
+        stack: List[Tuple[Any, str, str, bool]] = [(root, "", "", False)]
         while stack:
             if walk.nodes >= MAX_NODES_PER_METHOD:
                 walk.truncated = True
                 break
-            expr, role = stack.pop()
+            expr, role, parent, atomic = stack.pop()
             if not _is_expr(expr):
                 continue
             walk.nodes += 1
             op = _op(expr)
+            interlocked = False
             if op in _CALL_OPS:
                 direction = _lock_direction(_call_name(bv, _safe(lambda expr=expr: expr.dest)))
                 if direction == "acquire":
@@ -256,13 +295,16 @@ def method_members(bv: Any, func: Any, identity: Tuple[int, int, int]) -> Tuple[
                 elif direction == "release":
                     walk.depth = max(0, walk.depth - 1)
                 elif direction == "atomic":
-                    walk.atomic_offsets.update(_interlocked_offsets(expr, identity))
-            if op in _FIELD_OPS:
-                offset = _safe(lambda expr=expr: expr.offset)
-                if _is_int(offset) and _base_is(_safe(lambda expr=expr: expr.src), identity):
-                    walk.record(offset, role == "dest", offset in walk.atomic_offsets)
+                    interlocked = True
+            offset = _this_offset(expr, op, identity)
+            if offset is not None:
+                if parent == "ADDRESS_OF":
+                    if atomic:
+                        walk.record(offset, True, True)
+                else:
+                    walk.record(offset, role == "dest", atomic)
             for crole, child in reversed(_ordered_children(expr, op)):
-                stack.append((child, crole))
+                stack.append((child, crole, op, atomic or (interlocked and crole == "params")))
         if walk.truncated:
             break
     return walk.members, walk.truncated
@@ -304,26 +346,35 @@ class _Scan:
     notes: Dict[str, List[str]] = field(default_factory=dict)
 
 
-def _scan(bv: Any, threading_model: str, should_stop: StopCheck) -> _Scan:
+def _scan(bv: Any, threading_model: str, should_stop: StopCheck, progress: Progress = None,
+          only_coclass: Optional[str] = None) -> _Scan:
     """Group candidate methods into one payload per coclass, recording every cap it hits.
 
     Truncation is never silent: a method dropped at :data:`MAX_METHODS`, and a
     method whose member walk stopped at :data:`MAX_MEMBERS_PER_METHOD` or
     :data:`MAX_NODES_PER_METHOD`, each add an "at least N" note so the report
-    and the log say that data was left out.
+    and the log say that data was left out.  ``progress(done, total)`` is called
+    every 256 functions; with ``only_coclass`` set, only the methods of that
+    coclass are walked.
     """
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     notes: Dict[str, List[str]] = {}
     dropped: Dict[str, int] = {}
     order: List[str] = []
     functions = _safe(lambda: list(bv.functions), []) or []
-    for index, func in enumerate(functions[:MAX_FUNCTIONS]):
-        if should_stop is not None and index % 256 == 0 and _safe(lambda: bool(should_stop()), False):
-            break
+    functions = functions[:MAX_FUNCTIONS]
+    for index, func in enumerate(functions):
+        if index % 256 == 0:
+            if should_stop is not None and _safe(lambda: bool(should_stop()), False):
+                break
+            if progress is not None:
+                _safe(lambda index=index: progress(index, len(functions)))
         found = _safe(lambda func=func: coclass_of(func))
         if found is None:
             continue
         coclass, identity = found
+        if only_coclass is not None and coclass != only_coclass:
+            continue
         members, truncated = method_members(bv, func, identity)
         if not members:
             continue
@@ -366,15 +417,16 @@ def coclass_payloads(bv: Any, threading_model: str, should_stop: StopCheck = Non
     return _scan(bv, threading_model, should_stop).payloads
 
 
-def analyze_view(bv: Any, threading_model: str, should_stop: StopCheck = None) -> List[Report]:
-    """Analyse every candidate coclass in ``bv`` and return a report for each.
+def analyze_view(bv: Any, threading_model: str, should_stop: StopCheck = None, progress: Progress = None,
+                 only_coclass: Optional[str] = None) -> List[Report]:
+    """Analyse every candidate coclass in ``bv`` (or only ``only_coclass``) and return a report for each.
 
     Any cap the collection hit (methods dropped at :data:`MAX_METHODS`, member
     accesses capped) is logged at warn level and appended to that coclass's
     report notes, so a large binary never yields a silently under-reported
     result.
     """
-    scan = _scan(bv, threading_model, should_stop)
+    scan = _scan(bv, threading_model, should_stop, progress, only_coclass)
     reports: List[Report] = []
     for payload in scan.payloads:
         report = analyze(payload)

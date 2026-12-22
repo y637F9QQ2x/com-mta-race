@@ -10,10 +10,13 @@ This is the single place that interprets the lock evidence attached to a
 
 A dominating call that is not a recognised primitive does not count: a method
 that happens to call some unrelated function around a write is still racing.
-When the caller names the dominating primitive (``access.lock``), it is
-classified; an unrecognised name is reported but, conservatively, still trusted
-as a lock when ``dominated_by_lock`` is set (the caller resolved the dominance,
-this module only categorises the name).
+When the caller names the dominating primitive (``access.lock``), the name
+must be an acquiring call that gives mutual exclusion (:func:`is_acquiring_lock`):
+entering a critical section, taking a slim reader/writer lock in exclusive mode,
+or one of the wait functions.  A release, initialise or delete call, a shared
+(reader) SRW acquisition, an interlocked intrinsic and an unrecognised name do
+not protect a write.  When the name is empty, the caller's
+``dominated_by_lock`` decision is trusted.
 
 The recognised families follow the documented Win32 and CRT synchronisation
 APIs (critical sections, slim reader/writer locks, the wait functions, and the
@@ -30,6 +33,7 @@ __all__ = (
     "SRW_LOCK",
     "WAIT",
     "classify_lock",
+    "is_acquiring_lock",
     "is_protected",
     "lock_category",
 )
@@ -65,6 +69,34 @@ def classify_lock(name: str) -> str:
     return ""
 
 
+#: Lower-cased substrings of the acquiring calls that give mutual exclusion, by category.
+_ACQUIRE_MARKERS = (
+    (CRITICAL_SECTION, ("entercriticalsection",)),  # also TryEnterCriticalSection
+    (SRW_LOCK, ("acquiresrwlockexclusive",)),  # also TryAcquireSRWLockExclusive
+)
+#: Lower-cased substrings that mark a call as not taking a lock at all.
+_NOT_ACQUIRE = ("leave", "release", "initialize", "delete", "shared")
+
+
+def is_acquiring_lock(name: str) -> bool:
+    """True when ``name`` is a call that acquires a mutually exclusive lock.
+
+    Accepts ``(Try)EnterCriticalSection``, ``(Try)AcquireSRWLockExclusive`` and
+    the wait functions (decorated forms included); rejects release, initialise
+    and delete calls, shared-mode SRW acquisition, interlocked intrinsics and
+    unrecognised names.
+    """
+    category = classify_lock(name)
+    if category == WAIT:
+        return True
+    if category not in (CRITICAL_SECTION, SRW_LOCK):
+        return False
+    lowered = name.lower()
+    if any(marker in lowered for marker in _NOT_ACQUIRE):
+        return False
+    return any(marker in lowered for marker in dict(_ACQUIRE_MARKERS)[category])
+
+
 def lock_category(access: MemberAccess) -> str:
     """The lock category that applies to ``access``: an interlocked atomic, or its named lock."""
     if access.atomic:
@@ -77,13 +109,13 @@ def is_protected(access: MemberAccess) -> bool:
 
     An interlocked atomic is always protected.  Otherwise the access is
     protected when a lock dominates it: when the dominating primitive is named,
-    it must classify as a recognised lock; when it is unnamed, the caller's
-    ``dominated_by_lock`` decision is trusted.
+    it must be an acquiring, mutually exclusive call (:func:`is_acquiring_lock`);
+    when it is unnamed, the caller's ``dominated_by_lock`` decision is trusted.
     """
     if access.atomic:
         return True
     if not access.dominated_by_lock:
         return False
     if access.lock:
-        return classify_lock(access.lock) != ""
+        return is_acquiring_lock(access.lock)
     return True

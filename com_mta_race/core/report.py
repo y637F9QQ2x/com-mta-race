@@ -18,7 +18,41 @@ from .normalize import normalize_coclass
 from .pairs import RacePair, rank_pairs
 from .rmw import RmwFinding, find_rmw
 
-__all__ = ("Report", "analyze")
+__all__ = ("Report", "analyze", "md_code", "md_text")
+
+
+def _one_line(value: str) -> str:
+    return str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
+def md_text(value: str, *, table: bool = False) -> str:
+    """Payload text (a coclass or method name) made safe as plain Markdown text.
+
+    CR/LF become spaces, backticks are escaped so they open no code span, and
+    inside a table cell ``|`` is escaped so it adds no column.
+    """
+    text = _one_line(value).replace("`", "\\`")
+    return text.replace("|", "\\|") if table else text
+
+
+def md_code(value: str, *, table: bool = False) -> str:
+    """Payload text rendered as one Markdown code span that it cannot end early.
+
+    The delimiter is one backtick longer than the longest backtick run in the
+    text (padded with spaces when the text starts or ends with a backtick), CR/LF
+    become spaces, and inside a table cell ``|`` is escaped so it adds no column.
+    """
+    text = _one_line(value)
+    longest = run = 0
+    for char in text:
+        run = run + 1 if char == "`" else 0
+        longest = max(longest, run)
+    fence = "`" * (longest + 1)
+    if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" ") and text.strip()):
+        text = f" {text} "
+    if table:
+        text = text.replace("|", "\\|")
+    return f"{fence}{text}{fence}"
 
 
 @dataclass(frozen=True)
@@ -80,11 +114,11 @@ class Report:
 
     def markdown(self) -> str:
         lines = [
-            f"# COM MTA shared-state races: {self.coclass}",
+            f"# COM MTA shared-state races: {md_text(self.coclass)}",
             "",
-            f"- ThreadingModel: `{self.apartment.model.strip() or '(none registered)'}`"
+            f"- ThreadingModel: {md_code(self.apartment.model.strip() or '(none registered)')}"
             f" -> {'MTA-concurrent' if self.apartment.concurrent else 'serialised (single-threaded apartment)'}",
-            f"- {self.apartment.rationale}.",
+            f"- {md_text(self.apartment.rationale)}.",
             f"- Methods analysed: {self.method_count}; member accesses: {self.member_count}.",
             "",
         ]
@@ -95,7 +129,7 @@ class Report:
                 lines.append("Unsynchronised read-modify-writes noted (informational, not an MTA race here):")
                 lines.append("")
                 for finding in self.rmw:
-                    lines.append(f"- `{finding.method}` on `this+{finding.offset:#x}`")
+                    lines.append(f"- {md_code(finding.method)} on `this+{finding.offset:#x}`")
         elif not self.pairs:
             lines.append("No racing method pairs found: every conflicting member write is synchronised.")
         else:
@@ -104,8 +138,10 @@ class Report:
             lines.append("| Severity | Offset | Method A | Method B | Conflict | RMW |")
             lines.append("| --- | --- | --- | --- | --- | --- |")
             for pair in self.pairs:
-                methods = f"`{pair.method_a}`"
-                partner = f"`{pair.method_b}` (self)" if pair.reflexive else f"`{pair.method_b}`"
+                methods = md_code(pair.method_a, table=True)
+                partner = md_code(pair.method_b, table=True)
+                if pair.reflexive:
+                    partner += " (self)"
                 lines.append(
                     f"| {pair.severity} | `this+{pair.offset:#x}` | {methods} | {partner} | "
                     f"{pair.access_kind} | {'yes' if pair.rmw else 'no'} |"

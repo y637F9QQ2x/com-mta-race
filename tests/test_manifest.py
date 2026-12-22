@@ -80,7 +80,7 @@ def test_descriptions(manifest):
 def test_version_matches_the_package(manifest):
     from com_mta_race import __version__
 
-    assert manifest["version"] == "1.0.0" == __version__
+    assert manifest["version"] == "1.0.1" == __version__
     assert VERSION_RE.match(manifest["version"])
 
 

@@ -55,6 +55,15 @@ class HLIL:
     def add(self, left: Any, right: Any, size: int = 4) -> Any:
         return self._node(Op.HLIL_ADD, [("left", left, _EXPR), ("right", right, _EXPR)], size)
 
+    def deref(self, src: Any, size: int = 4) -> Any:
+        return self._node(Op.HLIL_DEREF, [("src", src, _EXPR)], size)
+
+    def deref_ssa(self, src: Any, memory: int = 1, size: int = 4) -> Any:
+        return self._node(Op.HLIL_DEREF_SSA, [("src", src, _EXPR), ("src_memory", memory, "int")], size)
+
+    def array_index(self, src: Any, index: Any, size: int = 8) -> Any:
+        return self._node(Op.HLIL_ARRAY_INDEX, [("src", src, _EXPR), ("index", index, _EXPR)], size)
+
     def address_of(self, src: Any, size: int = 8) -> Any:
         return self._node(Op.HLIL_ADDRESS_OF, [("src", src, _EXPR)], size)
 

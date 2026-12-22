@@ -9,6 +9,8 @@ Two commands drive the same analysis:
 Both ask which apartment (ThreadingModel) to assume, defaulting to the setting,
 because the registered model is not always recoverable from a stripped binary;
 on the orchestrator path the research workflow supplies the registered value.
+The scan itself runs in a cancellable background task with progress text, and
+the report is shown on the main thread when it finishes.
 :func:`register` is idempotent; the package entry point calls it once.
 """
 
@@ -23,6 +25,7 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.errors import ComMtaRaceError
+from .core.report import md_text
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "cmd_scan_function", "cmd_scan_view", "register"]
 
@@ -118,27 +121,74 @@ def _choose_model() -> Optional[str]:
     return MODEL_CHOICES[index]
 
 
-def _combined_report(reports: List[Any], scope: str) -> str:
+def _combined_report(reports: List[Any], scope: str, note: str = "") -> str:
     racing = [report for report in reports if report.pairs]
     lines = [
-        f"# COM MTA shared-state races: {scope}",
+        f"# COM MTA shared-state races: {md_text(scope)}",
         "",
         f"Analysed {len(reports)} coclass(es); {len(racing)} have racing method pairs.",
         "",
     ]
+    if note:
+        lines.extend([f"**Note:** {note}", ""])
     for report in reports:
         lines.append(report.markdown())
         lines.append("")
     return "\n".join(lines)
 
 
-def _run(bv: Any, scope: str, reports: List[Any]) -> None:
+CANCELLED_NOTE = "the scan was cancelled; only the functions examined before cancellation are reported."
+
+
+def _run(bv: Any, scope: str, reports: List[Any], note: str = "") -> None:
+    if note:
+        adapter.log_warn(f"{scope}: {note}")
     if not reports:
-        _message(f"No candidate coclasses found in {scope} (no method takes a this pointer as its first argument).")
+        _message(
+            f"No candidate coclasses found in {scope} (no function whose first parameter is a pointer "
+            f"makes this-relative member accesses)." + (f" Note: {note}" if note else "")
+        )
         return
     for report in reports:
         adapter.log_info(report.plaintext())
-    _show(bv, f"{TITLE}: {scope}", _combined_report(reports, scope))
+    _show(bv, f"{TITLE}: {scope}", _combined_report(reports, scope, note))
+
+
+class _ScanTask(bn.BackgroundTaskThread):
+    """Run the scan off the UI thread, with progress text and cancellation."""
+
+    def __init__(self, bv: Any, scope: str, model: str, only_coclass: Optional[str] = None) -> None:
+        bn.BackgroundTaskThread.__init__(self, f"{TITLE}: scanning {scope}...", True)
+        self.bv = bv
+        self.scope = scope
+        self.model = model
+        self.only_coclass = only_coclass
+        self.reports: Optional[List[Any]] = None
+
+    def _progress(self, done: int, total: int) -> None:
+        self.progress = f"{TITLE}: scanning {self.scope} ({done} of {total} functions)..."
+
+    def run(self) -> None:
+        try:
+            reports = adapter.analyze_view(
+                self.bv, self.model, should_stop=lambda: self.cancelled, progress=self._progress,
+                only_coclass=self.only_coclass,
+            )
+            note = CANCELLED_NOTE if self.cancelled else ""
+            self.reports = reports
+            bn.execute_on_main_thread(lambda: _run(self.bv, self.scope, reports, note))
+        except ComMtaRaceError as exc:
+            bn.execute_on_main_thread(lambda exc=exc: _error(f"{TITLE}: {exc}"))
+        except Exception as exc:
+            adapter.log_error(f"{TITLE} scan failed unexpectedly:\n{traceback.format_exc()}")
+            bn.execute_on_main_thread(lambda exc=exc: _error(f"{TITLE} scan failed unexpectedly: {exc}"))
+
+
+def _start(bv: Any, scope: str, model: str, only_coclass: Optional[str] = None) -> Optional[List[Any]]:
+    """Start the background scan; returns its reports when it already finished (a synchronous run), else None."""
+    task = _ScanTask(bv, scope, model, only_coclass)
+    task.start()
+    return task.reports
 
 
 def cmd_scan_view(bv: Any) -> Optional[List[Any]]:
@@ -146,9 +196,7 @@ def cmd_scan_view(bv: Any) -> Optional[List[Any]]:
     model = _choose_model()
     if model is None:
         return None
-    reports = adapter.analyze_view(bv, model)
-    _run(bv, "whole view", reports)
-    return reports
+    return _start(bv, "whole view", model)
 
 
 def cmd_scan_function(bv: Any, func: Any) -> Optional[List[Any]]:
@@ -161,9 +209,7 @@ def cmd_scan_function(bv: Any, func: Any) -> Optional[List[Any]]:
     model = _choose_model()
     if model is None:
         return None
-    reports = [report for report in adapter.analyze_view(bv, model) if report.coclass == coclass]
-    _run(bv, f"coclass {coclass}", reports)
-    return reports
+    return _start(bv, f"coclass {coclass}", model, only_coclass=coclass)
 
 
 def _guarded(title: str, action: Callable[..., Any]) -> Callable[..., Any]:

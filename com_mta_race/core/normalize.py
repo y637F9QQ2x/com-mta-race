@@ -45,6 +45,7 @@ from .errors import ParseError
 from .model import (
     MAX_MEMBERS_PER_METHOD,
     MAX_METHODS,
+    MAX_NAME_LENGTH,
     MAX_SEQ,
     OP_LOAD,
     OP_STORE,
@@ -56,7 +57,7 @@ from .model import (
     is_offset,
 )
 
-__all__ = ("NormalizedInput", "normalize_coclass")
+__all__ = ("UNREADABLE_LOCK", "NormalizedInput", "normalize_coclass")
 
 _OP_ALIASES = MappingProxyType({
     "load": OP_LOAD,
@@ -89,6 +90,15 @@ def _as_text(value: Any) -> str:
     return value if isinstance(value, str) and "\x00" not in value else ""
 
 
+UNREADABLE_LOCK = "<unreadable lock name>"
+"""Lock name kept for a ``lock`` field that is present but cannot be read as text.
+
+It names no recognised primitive, so :func:`~.locks.is_protected` treats the
+access as unprotected (fail closed) instead of folding a failed read into the
+trusted "unnamed lock" case.
+"""
+
+
 def _bool(value: Any) -> bool:
     """A strict boolean read: only ``True``/``False`` are truthy, never 1 or "yes"."""
     return value is True
@@ -107,32 +117,64 @@ def _op(value: Any) -> Optional[str]:
     return canonical if canonical in OPS else None
 
 
+def _seq_valid(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and 0 <= value <= MAX_SEQ
+
+
 def _seq(value: Any, fallback: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SEQ:
-        return fallback
-    return value
+    return value if _seq_valid(value) else fallback
 
 
-def _member(entry: Any, position: int) -> Optional[MemberAccess]:
-    """One :class:`MemberAccess` from a payload member, or None when it is unusable."""
+def _has_invalid_seq(entry: Any) -> bool:
+    """True when ``entry`` carries a ``seq`` that is present (not None) but unusable."""
     if not isinstance(entry, Mapping):
-        return None
+        return False
+    value = entry.get("seq")
+    return value is not None and not _seq_valid(value)
+
+
+def _lock_name(entry: Mapping) -> Tuple[str, bool]:
+    """The access's lock name, and whether a present ``lock`` field was unreadable.
+
+    An absent, None or empty ``lock`` means "unnamed"; a value that is not text
+    (or contains NUL) becomes :data:`UNREADABLE_LOCK`, which never counts as a
+    recognised lock.
+    """
+    value = entry.get("lock")
+    if value is None:
+        return "", False
+    text = _as_text(value)
+    if text or value == "":
+        return text, False
+    return UNREADABLE_LOCK, True
+
+
+def _member(entry: Any, position: int, positional: bool) -> Tuple[Optional[MemberAccess], bool]:
+    """One :class:`MemberAccess` from a payload member (None when unusable), and whether its lock was unreadable.
+
+    ``positional`` makes the access order the entry's list position, ignoring
+    any explicit ``seq`` (used when a method carries an invalid ``seq``, so the
+    two scales are never mixed).
+    """
+    if not isinstance(entry, Mapping):
+        return None, False
     offset = _offset(entry.get("offset"))
     op = _op(entry.get("op"))
     if offset is None or op is None:
-        return None
-    lock = _as_text(entry.get("lock"))
+        return None, False
+    lock, unreadable = _lock_name(entry)
     try:
-        return MemberAccess(
+        access = MemberAccess(
             offset=offset,
             op=op,
             dominated_by_lock=_bool(entry.get("dominated_by_lock")),
             lock=lock[:1024],
             atomic=_bool(entry.get("atomic")),
-            seq=_seq(entry.get("seq"), position),
+            seq=position if positional else _seq(entry.get("seq"), position),
         )
     except (ValueError, TypeError):
-        return None
+        return None, False
+    return access, unreadable
 
 
 def _plural(count: int, singular: str, plural: str) -> str:
@@ -146,19 +188,31 @@ class _MethodOutcome:
     ``method`` is None when the entry was skipped (``reason`` says why);
     ``members_not_list`` marks a built method whose ``members`` field was not a
     list (treated as empty); ``member_overflow`` is how many member entries lay
-    beyond :data:`~.model.MAX_MEMBERS_PER_METHOD` (0 when none).  The caller
-    folds these into counted "at least N" notes, so neither a huge nor an
+    beyond :data:`~.model.MAX_MEMBERS_PER_METHOD` (0 when none);
+    ``skipped_members`` counts examined member entries that were unusable;
+    ``unreadable_locks`` counts accesses whose ``lock`` field could not be read;
+    ``invalid_seq`` marks a method whose explicit ``seq`` values were dropped
+    for list order; ``renamed`` marks a method given a fallback name.  The
+    caller folds these into counted "at least N" notes, so neither a huge nor an
     all-invalid entry list can grow the warning channel without bound.
     """
 
-    __slots__ = ("method", "reason", "members_not_list", "member_overflow")
+    __slots__ = ("method", "reason", "members_not_list", "member_overflow", "skipped_members",
+                 "unreadable_locks", "invalid_seq", "renamed", "index")
 
     def __init__(self, method: Optional[Method], reason: str,
-                 members_not_list: bool, member_overflow: int) -> None:
+                 members_not_list: bool, member_overflow: int, skipped_members: int = 0,
+                 unreadable_locks: int = 0, invalid_seq: bool = False, renamed: bool = False,
+                 index: int = 0) -> None:
         self.method = method
         self.reason = reason
         self.members_not_list = members_not_list
         self.member_overflow = member_overflow
+        self.skipped_members = skipped_members
+        self.unreadable_locks = unreadable_locks
+        self.invalid_seq = invalid_seq
+        self.renamed = renamed
+        self.index = index
 
 
 def _method(entry: Any, index: int) -> _MethodOutcome:
@@ -171,7 +225,8 @@ def _method(entry: Any, index: int) -> _MethodOutcome:
     if not isinstance(entry, Mapping):
         return _MethodOutcome(None, "not a mapping", False, 0)
     name = _as_text(entry.get("name")).strip()
-    if not is_name(name):
+    renamed = not is_name(name)
+    if renamed:
         name = f"method_{index}"
     raw_members = entry.get("members")
     if raw_members is None:
@@ -181,18 +236,38 @@ def _method(entry: Any, index: int) -> _MethodOutcome:
         raw_members = ()
     accesses: List[MemberAccess] = []
     overflow = 0
-    for position, raw in enumerate(raw_members):
-        if position >= MAX_MEMBERS_PER_METHOD:
-            overflow = len(raw_members) - position
-            break
-        access = _member(raw, position)
-        if access is not None:
-            accesses.append(access)
+    skipped = 0
+    unreadable_locks = 0
+    examined = min(len(raw_members), MAX_MEMBERS_PER_METHOD)
+    if len(raw_members) > examined:
+        overflow = len(raw_members) - examined
+    # One invalid seq would put explicit and positional orders on mixed scales,
+    # so the whole method falls back to list order (noted in a warning).
+    invalid_seq = any(_has_invalid_seq(raw_members[position]) for position in range(examined))
+    for position in range(examined):
+        access, unreadable = _member(raw_members[position], position, invalid_seq)
+        if access is None:
+            skipped += 1
+            continue
+        accesses.append(access)
+        if unreadable:
+            unreadable_locks += 1
     try:
         method = Method(name=name, accesses=tuple(accesses))
     except (ValueError, TypeError):
         return _MethodOutcome(None, "could not be built", False, 0)
-    return _MethodOutcome(method, "", members_not_list, overflow)
+    return _MethodOutcome(method, "", members_not_list, overflow, skipped, unreadable_locks,
+                          invalid_seq, renamed, index)
+
+
+def _unique_fallback(index: int, taken: set) -> str:
+    """A fallback method name for entry ``index`` that no other kept method uses."""
+    candidate = f"method_{index}"
+    suffix = 1
+    while candidate in taken:
+        candidate = f"method_{index}_{suffix}"
+        suffix += 1
+    return candidate
 
 
 def normalize_coclass(payload: Any) -> NormalizedInput:
@@ -211,15 +286,21 @@ def normalize_coclass(payload: Any) -> NormalizedInput:
         raw_methods = ()
     if isinstance(raw_methods, (str, bytes)) or not isinstance(raw_methods, Sequence):
         raise ParseError("methods must be a list of method objects")
-    name = _as_text(payload.get("coclass")).strip()
+    raw_name = payload.get("coclass")
+    name = _as_text(raw_name).strip()
+    coclass_renamed = False
     if not is_name(name):
+        coclass_renamed = raw_name is not None
         name = "coclass"
-    methods: List[Method] = []
+    outcomes: List[_MethodOutcome] = []
     skipped_not_mapping = 0
     skipped_unbuilt = 0
     bad_members_list = 0
     capped_members = 0
     capped_at_least = 0
+    skipped_members = 0
+    unreadable_locks = 0
+    invalid_seq_methods = 0
     dropped = 0
     for index, raw in enumerate(raw_methods):
         if index >= MAX_METHODS:
@@ -232,17 +313,60 @@ def normalize_coclass(payload: Any) -> NormalizedInput:
             else:
                 skipped_unbuilt += 1
             continue
-        methods.append(outcome.method)
+        outcomes.append(outcome)
+        skipped_members += outcome.skipped_members
+        unreadable_locks += outcome.unreadable_locks
+        if outcome.invalid_seq:
+            invalid_seq_methods += 1
         if outcome.members_not_list:
             bad_members_list += 1
         if outcome.member_overflow:
             capped_members += 1
             capped_at_least = max(capped_at_least, MAX_MEMBERS_PER_METHOD + outcome.member_overflow)
+    # A fallback name must not collide with a real method name (or another fallback).
+    taken = {outcome.method.name for outcome in outcomes if not outcome.renamed}
+    methods: List[Method] = []
+    renamed_methods = 0
+    for outcome in outcomes:
+        method = outcome.method
+        if outcome.renamed:
+            renamed_methods += 1
+            fallback = _unique_fallback(outcome.index, taken)
+            if fallback != method.name:
+                method = Method(name=fallback, accesses=method.accesses)
+            taken.add(method.name)
+        methods.append(method)
     warnings: List[str] = []
     if skipped_not_mapping:
         warnings.append(f"{_plural(skipped_not_mapping, 'method entry', 'method entries')} skipped: not a mapping")
     if skipped_unbuilt:
         warnings.append(f"{_plural(skipped_unbuilt, 'method entry', 'method entries')} skipped: could not be built")
+    if skipped_members:
+        warnings.append(
+            f"{_plural(skipped_members, 'member entry', 'member entries')} skipped: "
+            f"not a mapping, or unusable offset or op"
+        )
+    if unreadable_locks:
+        warnings.append(
+            f"{_plural(unreadable_locks, 'member access', 'member accesses')}: lock name could not be read, "
+            f"treated as unprotected"
+        )
+    if invalid_seq_methods:
+        warnings.append(
+            f"{_plural(invalid_seq_methods, 'method', 'methods')}: invalid seq value, "
+            f"access order taken from list position instead"
+        )
+    if renamed_methods:
+        warnings.append(
+            f"{_plural(renamed_methods, 'method', 'methods')}: name missing or unusable, "
+            f"shown as method_<index>"
+        )
+    if coclass_renamed:
+        warnings.append("coclass name unusable, shown as 'coclass'")
+    if len(threading) > MAX_NAME_LENGTH:
+        warnings.append(
+            f"threading_model truncated to its first {MAX_NAME_LENGTH} of {len(threading)} characters"
+        )
     if bad_members_list:
         warnings.append(f"{_plural(bad_members_list, 'method', 'methods')}: members is not a list, treated as empty")
     if capped_members:
@@ -258,7 +382,7 @@ def normalize_coclass(payload: Any) -> NormalizedInput:
     try:
         coclass = Coclass(
             name=name,
-            threading_model=threading[:1024],
+            threading_model=threading[:MAX_NAME_LENGTH],
             methods=tuple(methods),
             dropped_methods=dropped,
         )

@@ -85,3 +85,39 @@ def test_empty_coclass():
     report = analyze({"coclass": "Empty", "threading_model": "Both", "methods": []})
     assert report.method_count == 0 and report.pairs == ()
     assert report.rows() == []
+
+
+def test_markdown_escapes_payload_text():
+    # Regression: '|', backticks and newlines in names broke the table and code spans.
+    payload = {
+        "coclass": "CObj`|x",
+        "threading_model": "Free`\nweird",
+        "methods": [
+            {"name": "CObj::operator|", "members": [{"offset": 8, "op": "store"}]},
+            {"name": "Get`Value`", "members": [{"offset": 8, "op": "load"}]},
+        ],
+    }
+    md = analyze(payload).markdown()
+    heading = md.splitlines()[0]
+    assert heading == "# COM MTA shared-state races: CObj\\`|x"
+    rows = [line for line in md.splitlines() if line.startswith("| high") or line.startswith("| medium")]
+    assert rows
+    for row in rows:
+        # Exactly the seven unescaped separators of a six-column row.
+        assert row.replace("\\|", "").count("|") == 7, row
+    assert "``Get`Value` ``" in md or "`` Get`Value` ``" in md
+    model_line = next(line for line in md.splitlines() if line.startswith("- ThreadingModel:"))
+    assert "\n" not in model_line and "``Free` weird``" in model_line
+
+
+def test_md_code_handles_edge_cases():
+    from com_mta_race.core.report import md_code, md_text
+
+    assert md_code("plain") == "`plain`"
+    assert md_code("`x`") == "`` `x` ``"
+    assert md_code("a``b") == "```a``b```"
+    assert md_code("a|b", table=True) == "`a\\|b`"
+    assert md_code("a\r\nb") == "`a b`"
+    assert md_code(" x ") == "`  x  `"
+    assert md_text("a|`b\nc", table=True) == "a\\|\\`b c"
+    assert md_text("a|b") == "a|b"

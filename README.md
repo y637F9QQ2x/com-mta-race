@@ -54,6 +54,8 @@ Settings are under `Settings > COM MTA Race Finder`.
 `com_mta_race.defaultThreadingModel` is the apartment model assumed when the
 registered one is not supplied: `Both`, `Free` and `Neutral` can race in the
 MTA, while `Apartment` and `Main` are serialised by COM and are not reported.
+`Unknown` (or any unrecognised model) is treated as able to race in the MTA and
+is flagged in the report.
 
 ## Limitations
 
@@ -72,7 +74,11 @@ MTA, while `Apartment` and `Main` are serialised by COM and are not reported.
 - The registered `ThreadingModel` is assumed from the setting or the prompt when
   it is not supplied; a misread model changes whether a coclass is reported.
 - Only direct `this->member` accesses are counted; a member reached through an
-  aliased copy of `this` is not.
+  aliased copy of `this` is not. When `this` is untyped (`void*`, `int64_t*`),
+  accesses written as `*this`, `*(this + 0x8)` or `this[1]` (scaled by the
+  element size) are counted by offset, and all such methods are grouped under
+  the pointer type's name (for example `void` or `int64_t`); other untyped
+  forms are not counted.
 
 ## Prior art
 
@@ -96,10 +102,10 @@ here and claims nothing as first or only.
 - MS-RPC-Fuzzer, warpnet; Dranzer, CERT/CC: MS-RPC and ActiveX/COM dynamic
   fuzzing.
 
-This extension adds the combined artifact none of them provides together:
-`ThreadingModel` gating times load/store read-modify-write discrimination times
-lock dominance (including interlocked) times ranked conflicting method pairs,
-delivered as a Binary Ninja extension with a pure, orchestrator-drivable core.
+This extension combines `ThreadingModel` gating, load/store and
+read-modify-write discrimination, lock and interlocked dominance, and ranking of
+conflicting method pairs in a Binary Ninja extension with a pure core that can
+also run headless.
 No code from these projects is used; this implementation follows the public COM
 in-process-server threading documentation and Binary Ninja's documented IL and
 dominator APIs. This extension is not affiliated with or endorsed by Vector 35,

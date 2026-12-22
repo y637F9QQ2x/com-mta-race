@@ -56,8 +56,11 @@ def test_bad_members_are_skipped_not_fatal():
         {"offset": 8, "op": "load"},
         {"offset": -1, "op": "load"},
     ]}]}
-    method = normalize_coclass(payload).coclass.methods[0]
+    result = normalize_coclass(payload)
+    method = result.coclass.methods[0]
     assert len(method.accesses) == 1 and method.accesses[0].offset == 8
+    # Regression: the four dropped entries are counted, never dropped silently.
+    assert any("4 member entries skipped" in w for w in result.warnings), result.warnings
 
 
 def test_bad_method_entries_warn_and_skip():
@@ -154,3 +157,112 @@ def test_warning_channel_stays_bounded_across_input_scale():
 
 def test_repr_is_informative():
     assert "coclass" in repr(normalize_coclass({"methods": []}))
+
+
+def test_skipped_members_are_summed_across_methods_in_one_warning():
+    payload = {"methods": [
+        {"name": "A", "members": [{"offset": 2 ** 64, "op": "load"}]},
+        {"name": "B", "members": [{"offset": 0, "op": 5}, {"offset": True, "op": "load"}]},
+    ]}
+    result = normalize_coclass(payload)
+    skipped = [w for w in result.warnings if "skipped" in w and "member" in w]
+    assert skipped == ["3 member entries skipped: not a mapping, or unusable offset or op"]
+
+
+def test_valid_members_raise_no_skip_warning():
+    result = normalize_coclass({"methods": [{"name": "M", "members": [{"offset": 0, "op": "load"}]}]})
+    assert result.warnings == ()
+
+
+@pytest.mark.parametrize("bad_lock", [5, ["x"], "Foo\x00", {"a": 1}, True])
+def test_unreadable_lock_is_not_trusted_as_protection(bad_lock):
+    # Regression (fail-open): an unreadable lock name must not become the
+    # trusted "unnamed lock" case.
+    from com_mta_race.core.locks import is_protected
+    from com_mta_race.core.normalize import UNREADABLE_LOCK
+
+    payload = {"methods": [{"name": "M", "members": [
+        {"offset": 8, "op": "store", "dominated_by_lock": True, "lock": bad_lock}]}]}
+    result = normalize_coclass(payload)
+    access = result.coclass.methods[0].accesses[0]
+    assert access.lock == UNREADABLE_LOCK
+    assert is_protected(access) is False
+    assert any("lock name could not be read" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("member", [
+    {"offset": 8, "op": "store", "dominated_by_lock": True},
+    {"offset": 8, "op": "store", "dominated_by_lock": True, "lock": None},
+    {"offset": 8, "op": "store", "dominated_by_lock": True, "lock": ""},
+])
+def test_absent_or_empty_lock_stays_the_unnamed_case(member):
+    from com_mta_race.core.locks import is_protected
+
+    result = normalize_coclass({"methods": [{"name": "M", "members": [member]}]})
+    access = result.coclass.methods[0].accesses[0]
+    assert access.lock == "" and is_protected(access) is True
+    assert result.warnings == ()
+
+
+def test_invalid_seq_falls_back_to_list_order_for_the_whole_method():
+    # Regression: a load with seq=10 and a store with an invalid seq must not be
+    # reordered (the invalid one used to become position 1, before the load).
+    from com_mta_race.core.rmw import find_rmw
+
+    payload = {"methods": [{"name": "Inc", "members": [
+        {"offset": 8, "op": "load", "seq": 10},
+        {"offset": 8, "op": "store", "seq": 2 ** 40},
+    ]}]}
+    result = normalize_coclass(payload)
+    method = result.coclass.methods[0]
+    assert [a.seq for a in method.accesses] == [0, 1]
+    assert len(find_rmw(method)) == 1
+    assert any("invalid seq" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("bad_seq", [-1, True, "3", 1.5, 2 ** 32])
+def test_each_invalid_seq_form_is_counted(bad_seq):
+    payload = {"methods": [{"name": "M", "members": [{"offset": 0, "op": "load", "seq": bad_seq}]}]}
+    result = normalize_coclass(payload)
+    assert any("1 method: invalid seq" in w for w in result.warnings)
+
+
+def test_valid_and_missing_seq_raise_no_warning():
+    payload = {"methods": [{"name": "M", "members": [
+        {"offset": 0, "op": "load", "seq": 5}, {"offset": 0, "op": "store"}, {"offset": 0, "op": "load", "seq": None}]}]}
+    result = normalize_coclass(payload)
+    assert [a.seq for a in result.coclass.methods[0].accesses] == [5, 1, 2]
+    assert result.warnings == ()
+
+
+def test_renamed_methods_are_counted_in_a_warning():
+    result = normalize_coclass({"methods": [{"members": []}, {"name": "a\nb", "members": []}, {"name": "Ok"}]})
+    assert [m.name for m in result.coclass.methods] == ["method_0", "method_1", "Ok"]
+    assert any("2 methods: name missing or unusable" in w for w in result.warnings)
+
+
+def test_fallback_name_never_collides_with_a_real_method():
+    result = normalize_coclass({"methods": [
+        {"name": "method_1", "members": []},
+        {"name": 5, "members": []},
+        {"name": "method_1_1", "members": []},
+    ]})
+    names = [m.name for m in result.coclass.methods]
+    assert names[0] == "method_1" and names[2] == "method_1_1"
+    assert names[1] not in ("method_1", "method_1_1")
+    assert len(set(names)) == 3
+
+
+def test_renamed_coclass_is_warned_but_absent_coclass_is_not():
+    bad = normalize_coclass({"coclass": "x\ny", "methods": []})
+    assert bad.coclass.name == "coclass"
+    assert any("coclass name unusable" in w for w in bad.warnings)
+    assert normalize_coclass({"methods": []}).warnings == ()
+
+
+def test_overlong_threading_model_truncation_is_warned():
+    from com_mta_race.core.model import MAX_NAME_LENGTH
+
+    result = normalize_coclass({"threading_model": "B" * (MAX_NAME_LENGTH + 7), "methods": []})
+    assert len(result.coclass.threading_model) == MAX_NAME_LENGTH
+    assert any(f"of {MAX_NAME_LENGTH + 7} characters" in w for w in result.warnings)
