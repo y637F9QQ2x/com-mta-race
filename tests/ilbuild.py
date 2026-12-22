@@ -22,9 +22,16 @@ class HLIL:
 
     def __init__(self, func: Any) -> None:
         self.func = func
+        self.address = 0
+        """Address given to every node built from now on (0: unknown)."""
 
-    def _node(self, op: Any, operands: List, size: int = 0, address: int = 0) -> Any:
-        return bn.FakeHLILInstruction(op, operands, size, address)
+    def _node(self, op: Any, operands: List, size: int = 0, address: Optional[int] = None) -> Any:
+        return bn.FakeHLILInstruction(op, operands, size, self.address if address is None else address)
+
+    def typed(self, node: Any, type_obj: Any) -> Any:
+        """Give ``node`` an expression type (``expr_type``) and return it."""
+        node.fake_expr_type = type_obj
+        return node
 
     def var(self, variable: Any, size: int = 8) -> Any:
         return self._node(Op.HLIL_VAR, [("var", variable, "Variable")], size)

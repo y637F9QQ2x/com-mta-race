@@ -33,7 +33,9 @@ The commands are under `Plugins > COM MTA Race Finder`:
 - `Plugins > COM MTA Race Finder > Find MTA Shared-State Races...` scans every
   candidate coclass in the binary. A function is a candidate method when its
   first parameter is a pointer (the `this` pointer); methods are grouped by the
-  type of that pointer.
+  type of that pointer. When that pointer is untyped (`void*`, `int64_t*`), a
+  method whose symbol name is qualified (`CFoo::Method`, for example from a
+  public PDB) is grouped under its class (`CFoo`) instead.
 - `Plugins > COM MTA Race Finder > Find MTA Races for This Coclass...` is a
   function command (right-click a function): it analyses the coclass of that
   function's `this` pointer.
@@ -41,7 +43,10 @@ The commands are under `Plugins > COM MTA Race Finder`:
 Both commands ask which `ThreadingModel` to assume for the coclasses, because a
 stripped binary does not always carry the registration. The result is a ranked
 report of the racing method pairs, each with the shared offset, the conflict
-kind (write-write or read-write) and whether it forms a read-modify-write.
+kind (write-write or read-write), whether it forms a read-modify-write and,
+when known, the address of the unsynchronised store. Coclasses with the most
+high-severity pairs are listed first; coclasses with nothing to report are
+named in one summary line at the end.
 
 ## Settings
 
@@ -65,20 +70,35 @@ is flagged in the report.
   groups by the pointer type's name, so interfaces sharing an object layout are
   grouped together and non-method functions with a leading pointer parameter can
   appear. Give the `this` parameter a real type for the best grouping.
-- Lock dominance in the in-view analysis is a bounded heuristic: a running depth
-  over the High Level IL raised by `EnterCriticalSection` / `AcquireSRWLock*`
-  and lowered by their release calls. A lock taken across a branch, a lock held
-  in a callee, and `WaitFor*` waits are not modelled here. Precise dominance
-  (from a dominator tree) is used when it is supplied through the analysis data
-  on the orchestrator path.
+- Lock dominance in the in-view analysis is a bounded heuristic: a stack of held
+  locks over the High Level IL, pushed by `(Try)EnterCriticalSection` /
+  `AcquireSRWLock*` and popped by their release calls. A shared (reader)
+  `AcquireSRWLockShared` does not protect a write. The out-of-line ATL and C++
+  runtime wrappers `CComCriticalSection`, `CComAutoCriticalSection` and
+  `CComSafeDeleteCriticalSection` `Lock`/`Unlock`,
+  `CComObjectRootEx<CComMultiThreadModel>::Lock`/`Unlock`,
+  `_Mtx_lock`/`_Mtx_unlock` and `std::mutex::lock`/`unlock` count as
+  exclusive locks; other wrappers do not. A lock taken across a branch, a lock
+  held in a callee, and `WaitFor*` waits are not modelled here. Precise
+  dominance (from a dominator tree) is used when it is supplied through the
+  analysis data on the orchestrator path.
 - The registered `ThreadingModel` is assumed from the setting or the prompt when
   it is not supplied; a misread model changes whether a coclass is reported.
 - Only direct `this->member` accesses are counted; a member reached through an
-  aliased copy of `this` is not. When `this` is untyped (`void*`, `int64_t*`),
-  accesses written as `*this`, `*(this + 0x8)` or `this[1]` (scaled by the
-  element size) are counted by offset, and all such methods are grouped under
-  the pointer type's name (for example `void` or `int64_t`); other untyped
-  forms are not counted.
+  aliased copy of `this` or through a pointer member (`this->p->x`) is not. A
+  member of an embedded struct (`this->inner.x`) and a constant index into an
+  embedded array (`this->arr[2]`) are counted at their own offset; a variable
+  index counts as a read of the whole array member. When `this` is untyped
+  (`void*`, `int64_t*`), accesses written as `*this`, `*(this + 0x8)` or
+  `this[1]` (scaled by the element size) are counted by offset, and the methods
+  are grouped by the class in their symbol name when it has one, otherwise
+  under the pointer type's name (for example `void` or `int64_t`); other
+  untyped forms are not counted.
+- Work is capped so a large binary cannot stall the scan: at most 200,000
+  functions per view, 4,096 methods per coclass, 8,192 member accesses and
+  200,000 High Level IL nodes per method, 1,024 methods per member offset, and
+  20,000 ranked pairs per coclass. Every cap that is reached is logged and noted
+  in the report as "at least N", so nothing is left out silently.
 
 ## Prior art
 

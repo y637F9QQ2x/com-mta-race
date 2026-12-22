@@ -144,3 +144,15 @@ def test_workflows():
     assert "macos" not in ci.lower()
     release = _read_bytes(".github/workflows/release.yml").decode("utf-8")
     assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release
+
+
+def test_installinstructions_use_the_suite_text(manifest):
+    expected = "Install via the Extension Manager (Plugins > Manage Extensions)."
+    assert manifest["installinstructions"] == {"Darwin": expected, "Linux": expected, "Windows": expected}
+
+
+def test_plugin_json_is_canonically_formatted(manifest):
+    raw = _read_bytes("plugin.json")
+    assert not raw.startswith(b"\xef\xbb\xbf"), "plugin.json must not start with a BOM"
+    canonical = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    assert raw == canonical.encode("utf-8")

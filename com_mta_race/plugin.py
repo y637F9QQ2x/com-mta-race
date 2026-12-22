@@ -25,7 +25,7 @@ import binaryninja as bn
 
 from . import bn_adapter as adapter
 from .core.errors import ComMtaRaceError
-from .core.report import md_text
+from .core.report import md_code, md_text
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "cmd_scan_function", "cmd_scan_view", "register"]
 
@@ -121,7 +121,20 @@ def _choose_model() -> Optional[str]:
     return MODEL_CHOICES[index]
 
 
+def _needs_section(report: Any) -> bool:
+    """True when a coclass's report has something to show: pairs, notes, or noted non-MTA RMWs."""
+    return bool(report.pairs or report.warnings or (not report.apartment.concurrent and report.rmw))
+
+
 def _combined_report(reports: List[Any], scope: str, note: str = "") -> str:
+    """One Markdown page for several coclasses.
+
+    Coclasses with the most high-severity pairs come first (then the most
+    pairs).  A coclass with nothing to show (no pairs, no notes, no noted
+    non-MTA read-modify-writes) is listed in one summary line instead of a full
+    section; any coclass that carries notes, such as a truncation note, keeps
+    its full section.
+    """
     racing = [report for report in reports if report.pairs]
     lines = [
         f"# COM MTA shared-state races: {md_text(scope)}",
@@ -131,8 +144,19 @@ def _combined_report(reports: List[Any], scope: str, note: str = "") -> str:
     ]
     if note:
         lines.extend([f"**Note:** {note}", ""])
-    for report in reports:
+    shown = sorted(
+        (report for report in reports if _needs_section(report)),
+        key=lambda report: (-report.high_severity, -report.race_count),
+    )
+    quiet = [report for report in reports if not _needs_section(report)]
+    for report in shown:
         lines.append(report.markdown())
+        lines.append("")
+    if quiet:
+        names = ", ".join(md_code(report.coclass) for report in quiet)
+        lines.append(f"## Coclasses without racing pairs ({len(quiet)})")
+        lines.append("")
+        lines.append(names)
         lines.append("")
     return "\n".join(lines)
 

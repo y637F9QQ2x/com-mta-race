@@ -19,9 +19,10 @@ Each class validates its fields on construction: a wrong type raises
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 __all__ = (
+    "MAX_ADDRESS",
     "MAX_MEMBERS_PER_METHOD",
     "MAX_METHODS",
     "MAX_NAME_LENGTH",
@@ -33,6 +34,7 @@ __all__ = (
     "Coclass",
     "MemberAccess",
     "Method",
+    "is_address",
     "is_int",
     "is_name",
     "is_offset",
@@ -46,6 +48,8 @@ OPS: Tuple[str, ...] = (OP_LOAD, OP_STORE)
 
 MAX_OFFSET = (1 << 64) - 1
 """Largest member offset accepted (a 64-bit object is already implausible, but bounded)."""
+MAX_ADDRESS = (1 << 64) - 1
+"""Largest instruction address accepted for an access."""
 MAX_SEQ = (1 << 32) - 1
 """Largest access-order index accepted."""
 MAX_NAME_LENGTH = 1024
@@ -66,6 +70,11 @@ def is_offset(value: object) -> bool:
     return is_int(value) and 0 <= value <= MAX_OFFSET  # type: ignore[operator]
 
 
+def is_address(value: object) -> bool:
+    """True for an instruction address: an integer from 0 to :data:`MAX_ADDRESS`."""
+    return is_int(value) and 0 <= value <= MAX_ADDRESS  # type: ignore[operator]
+
+
 def is_name(value: object) -> bool:
     """True for a single-line name of 1 to :data:`MAX_NAME_LENGTH` characters."""
     return (
@@ -82,7 +91,9 @@ class MemberAccess:
     ``lock`` is the name of the synchronisation primitive the caller found to
     dominate the access (``""`` when none or unknown); ``atomic`` marks an
     access carried out by an interlocked (lock-free atomic) operation, which is
-    race-safe on its own.
+    race-safe on its own.  ``address`` is the optional address of the
+    instruction that makes the access (None when unknown), so a report can point
+    at the racing store.
     """
 
     offset: int
@@ -91,6 +102,7 @@ class MemberAccess:
     lock: str = ""
     atomic: bool = False
     seq: int = 0
+    address: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not is_offset(self.offset):
@@ -105,6 +117,8 @@ class MemberAccess:
             raise ValueError(f"lock must be a str of at most {MAX_NAME_LENGTH} characters")
         if not is_int(self.seq) or not 0 <= self.seq <= MAX_SEQ:
             raise ValueError(f"seq must be an integer from 0 to {MAX_SEQ}")
+        if self.address is not None and not is_address(self.address):
+            raise ValueError(f"address must be None or an integer from 0 to {MAX_ADDRESS}")
 
     @property
     def is_store(self) -> bool:

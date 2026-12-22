@@ -1019,6 +1019,8 @@ class FakeHLILInstruction:
         self.expr_index = 0
         self.instr_index = 0
         self.broken = False
+        self.fake_expr_type: Optional[Type] = None
+        """Test hook: the value ``expr_type`` returns (None: unknown)."""
 
     @property
     def operation(self) -> HighLevelILOperation:
@@ -1037,6 +1039,10 @@ class FakeHLILInstruction:
     @property
     def address(self) -> int:
         return self._address
+
+    @property
+    def expr_type(self) -> Optional[Type]:
+        return self.fake_expr_type
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):

@@ -16,7 +16,7 @@ cross-method pairing is in :mod:`.pairs`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from .locks import is_protected
 from .model import Method
@@ -33,6 +33,8 @@ class OffsetUse:
     has_store: bool
     has_unprotected_store: bool
     has_unprotected_rmw: bool
+    store_address: Optional[int] = None
+    """Address of the method's first unprotected store to the member (None when unknown or none)."""
 
     @property
     def writes(self) -> bool:
@@ -59,13 +61,16 @@ def method_offset_use(method: Method) -> Dict[int, OffsetUse]:
     loads: Dict[int, bool] = {}
     stores: Dict[int, bool] = {}
     unprotected_store: Dict[int, bool] = {}
-    for access in method.accesses:
+    store_address: Dict[int, int] = {}
+    for _, access in _sorted_accesses(method):
         if access.is_load:
             loads[access.offset] = True
         else:
             stores[access.offset] = True
             if not is_protected(access):
                 unprotected_store[access.offset] = True
+                if access.address is not None and access.offset not in store_address:
+                    store_address[access.offset] = access.address
     rmw = {finding.offset for finding in find_rmw(method)}
     result: Dict[int, OffsetUse] = {}
     for offset in sorted(set(loads) | set(stores)):
@@ -75,6 +80,7 @@ def method_offset_use(method: Method) -> Dict[int, OffsetUse]:
             has_store=stores.get(offset, False),
             has_unprotected_store=unprotected_store.get(offset, False),
             has_unprotected_rmw=offset in rmw,
+            store_address=store_address.get(offset),
         )
     return result
 

@@ -119,7 +119,7 @@ PROPERTIES = [
     ("binaryview", "BinaryView", ["functions", "file"]),
     ("function", "Function", ["name", "symbol", "start", "parameter_vars", "hlil"]),
     ("highlevelil", "HighLevelILFunction", ["root", "ssa_form", "instructions"]),
-    ("highlevelil", "HighLevelILInstruction", ["operation", "size", "address", "detailed_operands"]),
+    ("highlevelil", "HighLevelILInstruction", ["operation", "size", "address", "detailed_operands", "expr_type"]),
     ("variable", "Variable", ["name", "type"]),
     ("types", "CoreSymbol", ["name", "short_name"]),
 ]
@@ -209,6 +209,7 @@ def _roles(cls: str) -> List[str]:
 ROLES_READ = {
     "HLIL_DEREF_FIELD": {"src", "offset"},
     "HLIL_STRUCT_FIELD": {"src", "offset"},
+    "HLIL_ARRAY_INDEX": {"src", "index"},
     "HLIL_ASSIGN": {"dest", "src"},
     "HLIL_VAR": {"var"},
     "HLIL_VAR_SSA": {"var"},

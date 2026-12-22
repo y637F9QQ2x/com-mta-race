@@ -76,9 +76,15 @@ class Report:
         return sum(1 for pair in self.pairs if pair.severity == "high")
 
     def rows(self) -> List[Dict[str, Any]]:
-        """One plain-data row per ranked racing pair (for an orchestrator tool)."""
-        return [
-            {
+        """One plain-data row per ranked racing pair (for an orchestrator tool).
+
+        A row carries an ``address`` key (the first unprotected store's
+        instruction address) only when that address is known, so rows built from
+        payloads without addresses keep exactly their earlier keys.
+        """
+        rows: List[Dict[str, Any]] = []
+        for pair in self.pairs:
+            row: Dict[str, Any] = {
                 "coclass": self.coclass,
                 "method_a": pair.method_a,
                 "method_b": pair.method_b,
@@ -89,8 +95,10 @@ class Report:
                 "read_modify_write": pair.rmw,
                 "rationale": pair.rationale,
             }
-            for pair in self.pairs
-        ]
+            if pair.address is not None:
+                row["address"] = pair.address
+            rows.append(row)
+        return rows
 
     def summary_line(self) -> str:
         if not self.apartment.concurrent:
@@ -106,8 +114,9 @@ class Report:
     def plaintext(self) -> str:
         lines = [self.summary_line()]
         for pair in self.pairs:
+            at = f", store at {pair.address:#x}" if pair.address is not None else ""
             lines.append(f"  [{pair.severity}] {pair.method_a} / {pair.method_b} @ this+{pair.offset:#x} "
-                         f"({pair.access_kind}{', RMW' if pair.rmw else ''})")
+                         f"({pair.access_kind}{', RMW' if pair.rmw else ''}{at})")
         for warning in self.warnings:
             lines.append(f"  note: {warning}")
         return "\n".join(lines)
@@ -133,19 +142,29 @@ class Report:
         elif not self.pairs:
             lines.append("No racing method pairs found: every conflicting member write is synchronised.")
         else:
+            # The store address column appears only when some pair carries one, so
+            # payloads without addresses render exactly as before.
+            addresses = any(pair.address is not None for pair in self.pairs)
             lines.append(f"## Racing method pairs ({self.race_count})")
             lines.append("")
-            lines.append("| Severity | Offset | Method A | Method B | Conflict | RMW |")
-            lines.append("| --- | --- | --- | --- | --- | --- |")
+            if addresses:
+                lines.append("| Severity | Offset | Method A | Method B | Conflict | RMW | Store at |")
+                lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+            else:
+                lines.append("| Severity | Offset | Method A | Method B | Conflict | RMW |")
+                lines.append("| --- | --- | --- | --- | --- | --- |")
             for pair in self.pairs:
                 methods = md_code(pair.method_a, table=True)
                 partner = md_code(pair.method_b, table=True)
                 if pair.reflexive:
                     partner += " (self)"
-                lines.append(
+                row = (
                     f"| {pair.severity} | `this+{pair.offset:#x}` | {methods} | {partner} | "
                     f"{pair.access_kind} | {'yes' if pair.rmw else 'no'} |"
                 )
+                if addresses:
+                    row += f" {f'`{pair.address:#x}`' if pair.address is not None else '-'} |"
+                lines.append(row)
         if self.warnings:
             lines.append("")
             lines.append("## Notes")

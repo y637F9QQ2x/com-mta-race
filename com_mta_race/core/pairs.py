@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .apartment import Apartment
 from .model import Coclass
@@ -59,6 +59,8 @@ class RacePair:
     access_kind: str
     rmw: bool
     rationale: str
+    address: Optional[int] = None
+    """Address of the first unprotected store that makes this pair race (None when unknown)."""
 
     @property
     def sort_key(self) -> Tuple:
@@ -71,6 +73,14 @@ class RankedPairs:
 
     pairs: Tuple[RacePair, ...]
     warnings: Tuple[str, ...]
+
+
+def _store_address(use_a: OffsetUse, use_b: OffsetUse) -> Optional[int]:
+    """The first known unprotected store address of the pair, method A's first."""
+    for use in (use_a, use_b):
+        if use.has_unprotected_store and use.store_address is not None:
+            return use.store_address
+    return None
 
 
 def _pair(name_a: str, use_a: OffsetUse, name_b: str, use_b: OffsetUse, offset: int) -> RacePair:
@@ -96,7 +106,7 @@ def _pair(name_a: str, use_a: OffsetUse, name_b: str, use_b: OffsetUse, offset: 
     else:
         detail = "an unsynchronised writer can tear a concurrent read"
     rationale = f"{name_a} and {name_b} race on this+{offset:#x}: {detail}"
-    return RacePair(name_a, name_b, offset, False, severity, kind, rmw, rationale)
+    return RacePair(name_a, name_b, offset, False, severity, kind, rmw, rationale, _store_address(use_a, use_b))
 
 
 def _reflexive(name: str, use: OffsetUse, offset: int) -> RacePair:
@@ -105,7 +115,7 @@ def _reflexive(name: str, use: OffsetUse, offset: int) -> RacePair:
         "two concurrent writers can corrupt the member"
     )
     rationale = f"{name} racing against itself on this+{offset:#x}: {detail}"
-    return RacePair(name, name, offset, True, SEVERITY_HIGH, "write-write", rmw, rationale)
+    return RacePair(name, name, offset, True, SEVERITY_HIGH, "write-write", rmw, rationale, use.store_address)
 
 
 class _Collector:
@@ -141,18 +151,34 @@ def rank_pairs(coclass: Coclass, apartment: Apartment) -> RankedPairs:
             by_offset.setdefault(offset, []).append((index, use))
     warnings: List[str] = []
     groups = []
+    capped_offsets = 0
+    busiest_offset = 0
+    busiest_count = 0
     for offset in sorted(by_offset):
         accessors = by_offset[offset]
         if len(accessors) > MAX_ACCESSORS_PER_OFFSET:
-            warnings.append(
-                f"offset {offset:#x}: considered {MAX_ACCESSORS_PER_OFFSET} of at least {len(accessors)} methods"
-            )
+            capped_offsets += 1
+            if len(accessors) > busiest_count:
+                busiest_offset, busiest_count = offset, len(accessors)
             accessors = accessors[:MAX_ACCESSORS_PER_OFFSET]
         writers = [(index, use) for index, use in accessors if use.has_unprotected_store]
         if writers:
             storers = [(index, use) for index, use in accessors if use.has_store]
             readers = [(index, use) for index, use in accessors if not use.has_store]
             groups.append((offset, accessors, writers, storers, readers))
+    if capped_offsets:
+        # One counted summary, however many offsets hit the cap, so the warning
+        # channel stays bounded.
+        if capped_offsets == 1:
+            warnings.append(
+                f"offset {busiest_offset:#x}: considered {MAX_ACCESSORS_PER_OFFSET} of at least "
+                f"{busiest_count} methods"
+            )
+        else:
+            warnings.append(
+                f"{capped_offsets} offsets: considered {MAX_ACCESSORS_PER_OFFSET} methods each; the busiest, "
+                f"offset {busiest_offset:#x}, has at least {busiest_count} methods"
+            )
     collected = _Collector()
     emit = collected.add
 

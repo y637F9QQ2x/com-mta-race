@@ -14,7 +14,7 @@ workflow's Binary Ninja MCP, or the plugin's own adapter):
           "members": [
             {"offset": 8, "op": "load", "dominated_by_lock": False},
             {"offset": 8, "op": "store", "dominated_by_lock": False,
-             "lock": "", "atomic": False, "seq": 1},
+             "lock": "", "atomic": False, "seq": 1, "address": 0x180001234},
           ],
         },
       ],
@@ -53,6 +53,7 @@ from .model import (
     Coclass,
     MemberAccess,
     Method,
+    is_address,
     is_name,
     is_offset,
 )
@@ -149,20 +150,36 @@ def _lock_name(entry: Mapping) -> Tuple[str, bool]:
     return UNREADABLE_LOCK, True
 
 
-def _member(entry: Any, position: int, positional: bool) -> Tuple[Optional[MemberAccess], bool]:
-    """One :class:`MemberAccess` from a payload member (None when unusable), and whether its lock was unreadable.
+def _address(entry: Mapping) -> Tuple[Optional[int], bool]:
+    """The access's optional instruction address, and whether a present ``address`` was unusable.
+
+    An absent or None ``address`` means "unknown"; any other value that is not
+    an integer from 0 to 2**64-1 is dropped (the access itself is kept).
+    """
+    value = entry.get("address")
+    if value is None:
+        return None, False
+    if is_address(value):
+        return value, False
+    return None, True
+
+
+def _member(entry: Any, position: int, positional: bool) -> Tuple[Optional[MemberAccess], bool, bool]:
+    """One :class:`MemberAccess` from a payload member (None when unusable), whether its lock was
+    unreadable, and whether a present ``address`` was unusable.
 
     ``positional`` makes the access order the entry's list position, ignoring
     any explicit ``seq`` (used when a method carries an invalid ``seq``, so the
     two scales are never mixed).
     """
     if not isinstance(entry, Mapping):
-        return None, False
+        return None, False, False
     offset = _offset(entry.get("offset"))
     op = _op(entry.get("op"))
     if offset is None or op is None:
-        return None, False
+        return None, False, False
     lock, unreadable = _lock_name(entry)
+    address, bad_address = _address(entry)
     try:
         access = MemberAccess(
             offset=offset,
@@ -171,10 +188,11 @@ def _member(entry: Any, position: int, positional: bool) -> Tuple[Optional[Membe
             lock=lock[:1024],
             atomic=_bool(entry.get("atomic")),
             seq=position if positional else _seq(entry.get("seq"), position),
+            address=address,
         )
     except (ValueError, TypeError):
-        return None, False
-    return access, unreadable
+        return None, False, False
+    return access, unreadable, bad_address
 
 
 def _plural(count: int, singular: str, plural: str) -> str:
@@ -198,12 +216,12 @@ class _MethodOutcome:
     """
 
     __slots__ = ("method", "reason", "members_not_list", "member_overflow", "skipped_members",
-                 "unreadable_locks", "invalid_seq", "renamed", "index")
+                 "unreadable_locks", "invalid_seq", "renamed", "index", "bad_addresses")
 
     def __init__(self, method: Optional[Method], reason: str,
                  members_not_list: bool, member_overflow: int, skipped_members: int = 0,
                  unreadable_locks: int = 0, invalid_seq: bool = False, renamed: bool = False,
-                 index: int = 0) -> None:
+                 index: int = 0, bad_addresses: int = 0) -> None:
         self.method = method
         self.reason = reason
         self.members_not_list = members_not_list
@@ -213,6 +231,7 @@ class _MethodOutcome:
         self.invalid_seq = invalid_seq
         self.renamed = renamed
         self.index = index
+        self.bad_addresses = bad_addresses
 
 
 def _method(entry: Any, index: int) -> _MethodOutcome:
@@ -238,6 +257,7 @@ def _method(entry: Any, index: int) -> _MethodOutcome:
     overflow = 0
     skipped = 0
     unreadable_locks = 0
+    bad_addresses = 0
     examined = min(len(raw_members), MAX_MEMBERS_PER_METHOD)
     if len(raw_members) > examined:
         overflow = len(raw_members) - examined
@@ -245,19 +265,21 @@ def _method(entry: Any, index: int) -> _MethodOutcome:
     # so the whole method falls back to list order (noted in a warning).
     invalid_seq = any(_has_invalid_seq(raw_members[position]) for position in range(examined))
     for position in range(examined):
-        access, unreadable = _member(raw_members[position], position, invalid_seq)
+        access, unreadable, bad_address = _member(raw_members[position], position, invalid_seq)
         if access is None:
             skipped += 1
             continue
         accesses.append(access)
         if unreadable:
             unreadable_locks += 1
+        if bad_address:
+            bad_addresses += 1
     try:
         method = Method(name=name, accesses=tuple(accesses))
     except (ValueError, TypeError):
         return _MethodOutcome(None, "could not be built", False, 0)
     return _MethodOutcome(method, "", members_not_list, overflow, skipped, unreadable_locks,
-                          invalid_seq, renamed, index)
+                          invalid_seq, renamed, index, bad_addresses)
 
 
 def _unique_fallback(index: int, taken: set) -> str:
@@ -300,6 +322,7 @@ def normalize_coclass(payload: Any) -> NormalizedInput:
     capped_at_least = 0
     skipped_members = 0
     unreadable_locks = 0
+    bad_addresses = 0
     invalid_seq_methods = 0
     dropped = 0
     for index, raw in enumerate(raw_methods):
@@ -316,6 +339,7 @@ def normalize_coclass(payload: Any) -> NormalizedInput:
         outcomes.append(outcome)
         skipped_members += outcome.skipped_members
         unreadable_locks += outcome.unreadable_locks
+        bad_addresses += outcome.bad_addresses
         if outcome.invalid_seq:
             invalid_seq_methods += 1
         if outcome.members_not_list:
@@ -350,6 +374,11 @@ def normalize_coclass(payload: Any) -> NormalizedInput:
         warnings.append(
             f"{_plural(unreadable_locks, 'member access', 'member accesses')}: lock name could not be read, "
             f"treated as unprotected"
+        )
+    if bad_addresses:
+        warnings.append(
+            f"{_plural(bad_addresses, 'member access', 'member accesses')}: address unusable, "
+            f"shown without an address"
         )
     if invalid_seq_methods:
         warnings.append(

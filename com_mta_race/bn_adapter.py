@@ -11,9 +11,12 @@ live :class:`BinaryView` into the ``bn_analysis`` payloads the core consumes:
 * it assembles one payload per coclass and runs the core on it
   (:func:`analyze_view`).
 
-Lock dominance here is a bounded heuristic: a running depth over the High Level
-IL in operand order, raised by ``EnterCriticalSection`` / ``AcquireSRWLock*``
-and lowered by ``LeaveCriticalSection`` / ``ReleaseSRWLock*``.  Precise
+Lock dominance here is a bounded heuristic: a stack of held locks over the High
+Level IL in operand order, pushed by ``EnterCriticalSection`` /
+``AcquireSRWLock*`` (and a short allowlist of ATL and C++ runtime lock
+wrappers) and popped by the matching release calls.  Each access records the
+lock it is under, so the core's rule applies: only an exclusive acquisition
+protects a write, a shared (reader) SRW acquisition does not.  Precise
 dominance (from a dominator tree) is supplied through the payload on the
 orchestrator path; the limitation is documented in the README.  Every read of a
 Binary Ninja object is guarded, so a malformed object is skipped rather than
@@ -27,8 +30,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import binaryninja as bn
 
-from .core.locks import ATOMIC, CRITICAL_SECTION, SRW_LOCK, classify_lock
-from .core.model import MAX_MEMBERS_PER_METHOD, MAX_METHODS, MAX_OFFSET, OP_LOAD, OP_STORE
+from .core.locks import ATOMIC, CRITICAL_SECTION, SRW_LOCK, classify_lock, is_acquiring_lock
+from .core.model import MAX_ADDRESS, MAX_MEMBERS_PER_METHOD, MAX_METHODS, MAX_NAME_LENGTH, MAX_OFFSET, OP_LOAD, OP_STORE
 from .core.report import Report, analyze
 
 __all__ = [
@@ -58,6 +61,37 @@ _VAR_OPS = frozenset({"VAR", "VAR_SSA", "VAR_SSA_PARTIAL"})
 _CALL_OPS = frozenset({"CALL", "TAILCALL", "CALL_SSA", "SYSCALL", "SYSCALL_SSA"})
 _ASSIGN_OPS = frozenset({"ASSIGN", "VAR_INIT", "VAR_INIT_SSA", "ASSIGN_MEM_SSA", "ASSIGN_UNPACK", "ASSIGN_UNPACK_MEM_SSA"})
 _CONST_OPS = frozenset({"CONST", "CONST_PTR", "IMPORT", "EXTERN_PTR"})
+_MAX_MEMBER_DEPTH = 64
+"""Deepest chain of nested member expressions (``this->a.b[2].c``) followed."""
+
+_CS_LOCK = "EnterCriticalSection"
+_SRW_LOCK = "AcquireSRWLockExclusive"
+#: Out-of-line ATL and C++ runtime lock wrappers that take or drop an exclusive
+#: lock, by normalised name (see :func:`_wrapper_key`), with the canonical
+#: primitive they stand for.  Only these exact names count: a generic ``::Lock``
+#: match would also take ``CComObjectRootEx<CComSingleThreadModel>::Lock``, which
+#: is a no-op.
+_LOCK_WRAPPERS = {
+    "ccomcriticalsection::lock": ("acquire", _CS_LOCK),
+    "ccomcriticalsection::unlock": ("release", _CS_LOCK),
+    "ccomautocriticalsection::lock": ("acquire", _CS_LOCK),
+    "ccomautocriticalsection::unlock": ("release", _CS_LOCK),
+    "ccomsafedeletecriticalsection::lock": ("acquire", _CS_LOCK),
+    "ccomsafedeletecriticalsection::unlock": ("release", _CS_LOCK),
+    "ccomobjectrootex<ccommultithreadmodel>::lock": ("acquire", _CS_LOCK),
+    "ccomobjectrootex<ccommultithreadmodel>::unlock": ("release", _CS_LOCK),
+    "_mtx_lock": ("acquire", _SRW_LOCK),
+    "_mtx_unlock": ("release", _SRW_LOCK),
+    "std::mutex::lock": ("acquire", _SRW_LOCK),
+    "std::mutex::unlock": ("release", _SRW_LOCK),
+}
+#: Pointee type names of an untyped ``this`` pointer (``void*``, ``int64_t*``, ...).
+_UNTYPED_POINTEES = frozenset({
+    "void", "char", "signed char", "unsigned char", "wchar_t", "wchar16", "wchar32", "bool", "int", "unsigned int",
+    "short", "unsigned short", "long", "unsigned long", "long long", "unsigned long long",
+    "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
+    "intptr_t", "uintptr_t", "size_t", "ssize_t", "float", "double",
+})
 
 StopCheck = Optional[Callable[[], Any]]
 Progress = Optional[Callable[[int, int], Any]]
@@ -163,6 +197,37 @@ def _call_name(bv: Any, dest: Any) -> str:
     return ""
 
 
+def _wrapper_key(name: str) -> str:
+    """``name`` normalised for the wrapper allowlist.
+
+    Lower-cased, without ``class ``/``struct `` keywords, spaces, a parameter
+    list, an ``__imp_`` import prefix or ``ATL::`` qualifiers, so
+    ``ATL::CComObjectRootEx<class ATL::CComMultiThreadModel>::Lock`` and
+    ``CComObjectRootEx<CComMultiThreadModel>::Lock`` compare equal.
+    """
+    text = name.lower().replace("class ", "").replace("struct ", "").replace(" ", "")
+    text = text.split("(", 1)[0]
+    if text.startswith("__imp_"):
+        text = text[len("__imp_"):]
+    return text.replace("atl::", "")
+
+
+def _lock_call(name: str) -> Tuple[str, str]:
+    """``(direction, lock name)`` for a call target name.
+
+    ``direction`` is ``"acquire"``, ``"release"``, ``"atomic"`` or ``""``.  The
+    lock name is what an access under the lock records: the call's own name for
+    a Win32 primitive, or the primitive a recognised wrapper stands for.
+    """
+    if not isinstance(name, str) or not name:
+        return "", ""
+    wrapper = _LOCK_WRAPPERS.get(_wrapper_key(name))
+    if wrapper is not None:
+        return wrapper
+    direction = _lock_direction(name)
+    return direction, (name[:MAX_NAME_LENGTH] if direction in ("acquire", "release") else "")
+
+
 def _lock_direction(name: str) -> str:
     """``"acquire"``, ``"release"``, ``"atomic"`` or ``""`` for a call target name."""
     category = classify_lock(name)
@@ -185,22 +250,36 @@ class _Walk:
     bv: Any
     identity: Tuple[int, int, int]
     members: List[Dict[str, Any]] = field(default_factory=list)
-    depth: int = 0
+    held: List[str] = field(default_factory=list)
+    """The locks held at this point of the walk, innermost last."""
     seq: int = 0
     nodes: int = 0
     truncated: bool = False
 
-    def record(self, offset: int, is_store: bool, atomic: bool) -> None:
+    def lock(self) -> str:
+        """The lock an access here is under: an exclusive one when any is held, else the innermost."""
+        for name in reversed(self.held):
+            if is_acquiring_lock(name):
+                return name
+        return self.held[-1] if self.held else ""
+
+    def record(self, offset: int, is_store: bool, atomic: bool, address: Optional[int] = None) -> None:
         if len(self.members) >= MAX_MEMBERS_PER_METHOD:
             self.truncated = True
             return
-        self.members.append({
+        member: Dict[str, Any] = {
             "offset": offset,
             "op": OP_STORE if is_store else OP_LOAD,
-            "dominated_by_lock": self.depth > 0,
+            "dominated_by_lock": bool(self.held),
             "atomic": atomic,
             "seq": self.seq,
-        })
+        }
+        lock = self.lock()
+        if lock:
+            member["lock"] = lock
+        if address is not None:
+            member["address"] = address
+        self.members.append(member)
         self.seq += 1
 
 
@@ -212,18 +291,42 @@ def _const_offset(expr: Any) -> Optional[int]:
     return value if _is_int(value) and 0 <= value <= MAX_OFFSET else None
 
 
-def _this_offset(expr: Any, op: str, identity: Tuple[int, int, int]) -> Optional[int]:
+def _is_array(expr: Any) -> bool:
+    """True when ``expr``'s type is an array (an embedded array member, not a pointer)."""
+    return _safe(lambda: expr.expr_type.type_class.name == "ArrayTypeClass", False) is True
+
+
+def _nested_offset(src: Any, identity: Tuple[int, int, int], depth: int) -> Optional[int]:
+    """The offset of an embedded member value ``src`` inside ``this`` (``this->inner``), or None."""
+    if depth >= _MAX_MEMBER_DEPTH or not _is_expr(src):
+        return None
+    return _this_offset(src, _op(src), identity, depth + 1)
+
+
+def _this_offset(expr: Any, op: str, identity: Tuple[int, int, int], depth: int = 0) -> Optional[int]:
     """The ``this`` member offset that ``expr`` accesses, or None when it is not a member access.
 
     Typed ``this`` gives ``this->field`` (DEREF_FIELD / STRUCT_FIELD); an untyped
     ``this`` (``void*``, ``int64_t*``) gives ``*this``, ``*(this + CONST)`` and
     ``this[CONST]`` (scaled by the element size), which are recognised too.
+    A member of an embedded struct (``this->inner.x``, a STRUCT_FIELD over a
+    member) and a constant index into an embedded array (``this->arr[2]``, an
+    ARRAY_INDEX over an array-typed member) add their offset to the member's.
+    A member reached through a pointer (``this->p->x``) is never followed.
     """
     if op in _FIELD_OPS:
         offset = _safe(lambda: expr.offset)
-        if _is_int(offset) and _base_is(_safe(lambda: expr.src), identity):
+        if not _is_int(offset):
+            return None
+        src = _safe(lambda: expr.src)
+        if _base_is(src, identity):
             return offset
-        return None
+        if op != "STRUCT_FIELD":
+            return None  # DEREF_FIELD reads through a pointer
+        base = _nested_offset(src, identity, depth)
+        if base is None or offset < 0 or base + offset > MAX_OFFSET:
+            return None
+        return base + offset
     if op in _DEREF_OPS:
         src = _safe(lambda: expr.src)
         if _base_is(src, identity):
@@ -237,23 +340,37 @@ def _this_offset(expr: Any, op: str, identity: Tuple[int, int, int]) -> Optional
             return _const_offset(left)
         return None
     if op in _INDEX_OPS:
-        if not _base_is(_safe(lambda: expr.src), identity):
+        src = _safe(lambda: expr.src)
+        if _base_is(src, identity):
+            base = 0
+        elif _is_array(src):
+            base = _nested_offset(src, identity, depth)
+            if base is None:
+                return None
+        else:
             return None
         index = _const_offset(_safe(lambda: expr.index))
         size = _safe(lambda: expr.size)
         if index is None or not _is_int(size) or size <= 0:
             return None
-        offset = index * size
+        offset = base + index * size
         return offset if offset <= MAX_OFFSET else None
     return None
 
 
 def _roots(func: Any) -> List[Any]:
-    """The top-level High Level IL statements of ``func``, SSA form preferred, or ``[]``."""
+    """The top-level High Level IL statements of ``func``, or ``[]``.
+
+    The plain form is read first; SSA form is generated only as a fallback when
+    the plain form yields nothing, so a scan does not force SSA construction for
+    every function in the view (the walk handles both forms alike).
+    """
     hlil = _safe(lambda: func.hlil)
     if hlil is None:
         return []
-    for form in (_safe(lambda: hlil.ssa_form), hlil):
+    forms = (lambda: hlil, lambda: hlil.ssa_form)
+    for read in forms:
+        form = _safe(read)
         if form is None:
             continue
         statements = _safe(lambda form=form: list(form.instructions))
@@ -263,6 +380,14 @@ def _roots(func: Any) -> List[Any]:
         if root is not None:
             return [root]
     return []
+
+
+def _access_address(expr: Any) -> Optional[int]:
+    """The instruction address of a member access, or None (an address of 0 counts as unknown)."""
+    address = _safe(lambda: expr.address)
+    if _is_int(address) and 0 < address <= MAX_ADDRESS:
+        return address
+    return None
 
 
 def method_members(bv: Any, func: Any, identity: Tuple[int, int, int]) -> Tuple[List[Dict[str, Any]], bool]:
@@ -289,21 +414,28 @@ def method_members(bv: Any, func: Any, identity: Tuple[int, int, int]) -> Tuple[
             op = _op(expr)
             interlocked = False
             if op in _CALL_OPS:
-                direction = _lock_direction(_call_name(bv, _safe(lambda expr=expr: expr.dest)))
+                direction, lock = _lock_call(_call_name(bv, _safe(lambda expr=expr: expr.dest)))
                 if direction == "acquire":
-                    walk.depth += 1
+                    walk.held.append(lock)
                 elif direction == "release":
-                    walk.depth = max(0, walk.depth - 1)
+                    if walk.held:
+                        walk.held.pop()
                 elif direction == "atomic":
                     interlocked = True
             offset = _this_offset(expr, op, identity)
+            children = _ordered_children(expr, op)
             if offset is not None:
+                address = _access_address(expr)
                 if parent == "ADDRESS_OF":
                     if atomic:
-                        walk.record(offset, True, True)
+                        walk.record(offset, True, True, address)
                 else:
-                    walk.record(offset, role == "dest", atomic)
-            for crole, child in reversed(_ordered_children(expr, op)):
+                    walk.record(offset, role == "dest", atomic, address)
+                # The embedded member a nested access goes through (``this->inner``
+                # in ``this->inner.x``) is part of this access, not a separate read.
+                children = [(crole, child) for crole, child in children
+                            if crole != "src" or _this_offset(child, _op(child), identity) is None]
+            for crole, child in reversed(children):
                 stack.append((child, crole, op, atomic or (interlocked and crole == "params")))
         if walk.truncated:
             break
@@ -319,8 +451,59 @@ def _coclass_name(type_text: str) -> str:
     return text or type_text.strip() or "coclass"
 
 
+def _is_untyped(type_text: str) -> bool:
+    """True when a pointer type's text names no class (``void*``, ``int64_t*``, ``char const*``)."""
+    text = type_text.strip().rstrip("*").strip()
+    words = [word for word in text.split() if word not in ("const", "volatile")]
+    return " ".join(words) in _UNTYPED_POINTEES
+
+
+def _class_qualifier(name: str) -> str:
+    """The class part of a qualified method name (``CFoo::Method`` -> ``CFoo``), or ``""``.
+
+    Splits at the last ``::`` outside template arguments and before any
+    parameter list, so ``ATL::CComObject<CFoo>::AddRef`` gives
+    ``ATL::CComObject<CFoo>``.
+    """
+    angle = 0
+    split = -1
+    index = 0
+    while index < len(name):
+        char = name[index]
+        if char == "<":
+            angle += 1
+        elif char == ">":
+            angle = max(0, angle - 1)
+        elif char == "(" and angle == 0:
+            break
+        elif char == ":" and angle == 0 and name.startswith("::", index):
+            split = index
+            index += 2
+            continue
+        index += 1
+    return name[:split].strip() if split > 0 else ""
+
+
+def _symbol_class(func: Any) -> str:
+    """The class qualifier of ``func``'s symbol name (from a PDB or demangled export), or ``""``."""
+    for read in (lambda: func.symbol.short_name, lambda: func.name):
+        name = _safe(read)
+        if isinstance(name, str) and name:
+            qualifier = _class_qualifier(name)
+            if qualifier:
+                return qualifier
+    return ""
+
+
 def coclass_of(func: Any) -> Optional[Tuple[str, Tuple[int, int, int]]]:
-    """``(coclass name, this identity)`` when ``func`` is a method (first param a pointer), else None."""
+    """``(coclass name, this identity)`` when ``func`` is a method (first param a pointer), else None.
+
+    Methods are grouped by the type of ``this``.  When ``this`` is untyped
+    (``void*``, ``int64_t*``, as in a stripped or PDB-only binary), the class
+    qualifier of the function's symbol name (``CFoo::Method`` -> ``CFoo``) is
+    used instead when there is one, so unrelated classes do not collapse into
+    one ``void`` group.
+    """
     params = _safe(lambda: list(func.parameter_vars), []) or []
     if not params:
         return None
@@ -335,6 +518,10 @@ def coclass_of(func: Any) -> Optional[Tuple[str, Tuple[int, int, int]]]:
     text = _safe(lambda: str(type_obj), "") or ""
     if not is_pointer and not text.strip().endswith("*"):
         return None
+    if _is_untyped(text):
+        qualifier = _symbol_class(func)
+        if qualifier:
+            return qualifier, identity
     return _coclass_name(text), identity
 
 
@@ -344,6 +531,8 @@ class _Scan:
 
     payloads: List[Dict[str, Any]] = field(default_factory=list)
     notes: Dict[str, List[str]] = field(default_factory=dict)
+    view_notes: List[str] = field(default_factory=list)
+    """Notes that apply to every coclass of the view (functions left unscanned)."""
 
 
 def _scan(bv: Any, threading_model: str, should_stop: StopCheck, progress: Progress = None,
@@ -362,7 +551,15 @@ def _scan(bv: Any, threading_model: str, should_stop: StopCheck, progress: Progr
     dropped: Dict[str, int] = {}
     order: List[str] = []
     functions = _safe(lambda: list(bv.functions), []) or []
-    functions = functions[:MAX_FUNCTIONS]
+    view_notes: List[str] = []
+    if len(functions) > MAX_FUNCTIONS:
+        note = (
+            f"scanned {MAX_FUNCTIONS} of at least {len(functions)} functions; "
+            f"the rest were not analysed"
+        )
+        log_warn(note)
+        view_notes.append(note)
+        functions = functions[:MAX_FUNCTIONS]
     for index, func in enumerate(functions):
         if index % 256 == 0:
             if should_stop is not None and _safe(lambda: bool(should_stop()), False):
@@ -387,13 +584,10 @@ def _scan(bv: Any, threading_model: str, should_stop: StopCheck, progress: Progr
         if len(grouped[coclass]) < MAX_METHODS:
             grouped[coclass].append({"name": name, "members": members})
             if truncated:
-                notes[coclass].append(
-                    f"{name}: member accesses capped at {MAX_MEMBERS_PER_METHOD} "
-                    f"(at least {len(members)} recorded; some were not analysed)"
-                )
+                notes[coclass].append(_truncation_note(name, members))
         else:
             dropped[coclass] += 1
-    scan = _Scan()
+    scan = _Scan(view_notes=view_notes)
     for coclass in order:
         if dropped[coclass]:
             notes[coclass].append(
@@ -405,6 +599,19 @@ def _scan(bv: Any, threading_model: str, should_stop: StopCheck, progress: Progr
         )
         scan.notes[coclass] = notes[coclass]
     return scan
+
+
+def _truncation_note(name: str, members: List[Dict[str, Any]]) -> str:
+    """The note for a method whose walk stopped early, naming the cap that stopped it."""
+    if len(members) >= MAX_MEMBERS_PER_METHOD:
+        return (
+            f"{name}: member accesses capped at {MAX_MEMBERS_PER_METHOD} "
+            f"(at least {len(members)} recorded; some were not analysed)"
+        )
+    return (
+        f"{name}: IL walk capped at {MAX_NODES_PER_METHOD} nodes "
+        f"(at least {len(members)} member accesses recorded; the rest of the method was not analysed)"
+    )
 
 
 def coclass_payloads(bv: Any, threading_model: str, should_stop: StopCheck = None) -> List[Dict[str, Any]]:
@@ -430,9 +637,10 @@ def analyze_view(bv: Any, threading_model: str, should_stop: StopCheck = None, p
     reports: List[Report] = []
     for payload in scan.payloads:
         report = analyze(payload)
-        extra = tuple(scan.notes.get(payload["coclass"], ()))
-        for note in extra:
+        notes = tuple(scan.notes.get(payload["coclass"], ()))
+        for note in notes:
             log_warn(f"{payload['coclass']}: {note}")
+        extra = tuple(scan.view_notes) + notes
         if extra:
             report = replace(report, warnings=report.warnings + extra)
         reports.append(report)
