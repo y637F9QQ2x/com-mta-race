@@ -520,7 +520,8 @@ def _class_qualifier(name: str) -> str:
     parameter list, so ``ATL::CComObject<CFoo>::AddRef`` gives
     ``ATL::CComObject<CFoo>``.  A return type, calling convention or access
     specifier before the class (``void __cdecl CFoo::Bar(void)``) is dropped:
-    only the text after the last space outside template arguments is kept.
+    only the text after the last space outside template arguments and outside
+    MSVC quoted scopes (```anonymous namespace'``) is kept.
     """
     angle = 0
     split = -1
@@ -542,13 +543,18 @@ def _class_qualifier(name: str) -> str:
         return ""
     prefix = name[:split].strip()
     angle = 0
+    quote = 0
     start = 0
     for index, char in enumerate(prefix):
         if char == "<":
             angle += 1
         elif char == ">":
             angle = max(0, angle - 1)
-        elif char.isspace() and angle == 0:
+        elif char == "`":
+            quote += 1
+        elif char == "'" and quote:
+            quote -= 1
+        elif char.isspace() and angle == 0 and quote == 0:
             start = index + 1
     return prefix[start:]
 

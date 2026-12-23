@@ -152,3 +152,19 @@ def test_a_const_void_this_is_grouped_by_the_symbol_class():
 ])
 def test_class_qualifier_drops_the_return_type_and_calling_convention(name, expected):
     assert adapter._class_qualifier(name) == expected
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("`anonymous namespace'::CFoo::Bar", "`anonymous namespace'::CFoo"),
+    ("void __cdecl `anonymous namespace'::CFoo::Bar(void)", "`anonymous namespace'::CFoo"),
+    ("ns::`anonymous namespace'::CFoo::Bar", "ns::`anonymous namespace'::CFoo"),
+    ("ATL::CComObject<class `anonymous namespace'::CFoo>::AddRef", "ATL::CComObject<class `anonymous namespace'::CFoo>"),
+])
+def test_class_qualifier_keeps_an_msvc_quoted_scope_whole(name, expected):
+    assert adapter._class_qualifier(name) == expected
+
+
+def test_an_anonymous_namespace_void_this_is_grouped_by_the_full_symbol_class():
+    co = Coclass("Unused")
+    func, this, h = co.method("`anonymous namespace'::CFoo::Inc", this_type=bn.Type(bn.TypeClass.PointerTypeClass, 8, "void*"))
+    assert adapter.coclass_of(func)[0] == "`anonymous namespace'::CFoo"
