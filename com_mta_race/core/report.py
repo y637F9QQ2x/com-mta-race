@@ -78,8 +78,8 @@ class Report:
     def rows(self) -> List[Dict[str, Any]]:
         """One plain-data row per ranked racing pair (for an orchestrator tool).
 
-        A row carries an ``address`` key (the first unprotected store's
-        instruction address) only when that address is known, so rows built from
+        A row carries an ``address`` key (the instruction address of the first
+        unprotected store with a known address) only when there is one, so rows built from
         payloads without addresses keep exactly their earlier keys.
         """
         rows: List[Dict[str, Any]] = []

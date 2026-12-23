@@ -34,7 +34,11 @@ class OffsetUse:
     has_unprotected_store: bool
     has_unprotected_rmw: bool
     store_address: Optional[int] = None
-    """Address of the method's first unprotected store to the member (None when unknown or none)."""
+    """Address of the method's first unprotected store to the member that has a known address.
+
+    None when no unprotected store has a known address.  An earlier unprotected
+    store without an address is skipped, so this may point at a later store.
+    """
 
     @property
     def writes(self) -> bool:

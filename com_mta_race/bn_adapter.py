@@ -217,7 +217,11 @@ def _lock_call(name: str) -> Tuple[str, str]:
 
     ``direction`` is ``"acquire"``, ``"release"``, ``"atomic"`` or ``""``.  The
     lock name is what an access under the lock records: the call's own name for
-    a Win32 primitive, or the primitive a recognised wrapper stands for.
+    a Win32 primitive, or the primitive a recognised wrapper stands for.  An
+    acquire whose name the core does not accept as an acquiring call
+    (``CCriticalSection::Enter``, ``CSRWLock::AcquireExclusive``) is recorded
+    without a name, so the core trusts ``dominated_by_lock``; a shared (reader)
+    SRW acquisition keeps its name, so the core still rejects it.
     """
     if not isinstance(name, str) or not name:
         return "", ""
@@ -225,7 +229,31 @@ def _lock_call(name: str) -> Tuple[str, str]:
     if wrapper is not None:
         return wrapper
     direction = _lock_direction(name)
+    if direction == "acquire" and not is_acquiring_lock(name) and _lock_family(name) != _SRW_SHARED:
+        return direction, ""
     return direction, (name[:MAX_NAME_LENGTH] if direction in ("acquire", "release") else "")
+
+
+_SRW_SHARED = "srw_shared"
+_SRW_EXCLUSIVE = "srw_exclusive"
+
+
+def _lock_family(name: str) -> str:
+    """The lock family a lock call takes or drops, so a release can find its acquire.
+
+    ``"critical_section"``, ``"srw_shared"``, ``"srw_exclusive"`` or ``""``.  A
+    recognised wrapper counts as the primitive it stands for.
+    """
+    if not isinstance(name, str) or not name:
+        return ""
+    wrapper = _LOCK_WRAPPERS.get(_wrapper_key(name))
+    canonical = wrapper[1] if wrapper is not None else name
+    category = classify_lock(canonical)
+    if category == CRITICAL_SECTION:
+        return CRITICAL_SECTION
+    if category == SRW_LOCK:
+        return _SRW_SHARED if "shared" in canonical.lower() else _SRW_EXCLUSIVE
+    return ""
 
 
 def _lock_direction(name: str) -> str:
@@ -250,18 +278,37 @@ class _Walk:
     bv: Any
     identity: Tuple[int, int, int]
     members: List[Dict[str, Any]] = field(default_factory=list)
-    held: List[str] = field(default_factory=list)
-    """The locks held at this point of the walk, innermost last."""
+    held: List[Tuple[str, str]] = field(default_factory=list)
+    """``(lock family, lock name)`` of the locks held at this point of the walk, innermost last.
+
+    An empty name is an exclusive acquire the core cannot name (a custom wrapper).
+    """
     seq: int = 0
     nodes: int = 0
     truncated: bool = False
 
+    def acquire(self, family: str, name: str) -> None:
+        self.held.append((family, name))
+
+    def release(self, family: str) -> None:
+        """Drop the most recent held lock of ``family``, else the innermost one."""
+        for index in range(len(self.held) - 1, -1, -1):
+            if family and self.held[index][0] == family:
+                del self.held[index]
+                return
+        if self.held:
+            self.held.pop()
+
     def lock(self) -> str:
-        """The lock an access here is under: an exclusive one when any is held, else the innermost."""
-        for name in reversed(self.held):
-            if is_acquiring_lock(name):
+        """The lock an access here is under: an exclusive one when any is held, else the innermost.
+
+        An unnamed exclusive lock gives ``""``, so the access records no name and
+        the core trusts ``dominated_by_lock``.
+        """
+        for _family, name in reversed(self.held):
+            if not name or is_acquiring_lock(name):
                 return name
-        return self.held[-1] if self.held else ""
+        return self.held[-1][1] if self.held else ""
 
     def record(self, offset: int, is_store: bool, atomic: bool, address: Optional[int] = None) -> None:
         if len(self.members) >= MAX_MEMBERS_PER_METHOD:
@@ -414,12 +461,12 @@ def method_members(bv: Any, func: Any, identity: Tuple[int, int, int]) -> Tuple[
             op = _op(expr)
             interlocked = False
             if op in _CALL_OPS:
-                direction, lock = _lock_call(_call_name(bv, _safe(lambda expr=expr: expr.dest)))
+                callee = _call_name(bv, _safe(lambda expr=expr: expr.dest))
+                direction, lock = _lock_call(callee)
                 if direction == "acquire":
-                    walk.held.append(lock)
+                    walk.acquire(_lock_family(callee), lock)
                 elif direction == "release":
-                    if walk.held:
-                        walk.held.pop()
+                    walk.release(_lock_family(callee))
                 elif direction == "atomic":
                     interlocked = True
             offset = _this_offset(expr, op, identity)
@@ -452,10 +499,18 @@ def _coclass_name(type_text: str) -> str:
 
 
 def _is_untyped(type_text: str) -> bool:
-    """True when a pointer type's text names no class (``void*``, ``int64_t*``, ``char const*``)."""
-    text = type_text.strip().rstrip("*").strip()
-    words = [word for word in text.split() if word not in ("const", "volatile")]
-    return " ".join(words) in _UNTYPED_POINTEES
+    """True when a pointer type's text names no class (``void*``, ``int64_t*``, ``char const*``, ``void* const``).
+
+    Pointer stars and ``const``/``volatile`` qualifiers are stripped repeatedly,
+    so a qualifier after the star does not hide the pointee.
+    """
+    text = type_text
+    while True:
+        stripped = text.strip().rstrip("*").strip()
+        stripped = " ".join(word for word in stripped.split() if word not in ("const", "volatile"))
+        if stripped == text:
+            return text in _UNTYPED_POINTEES
+        text = stripped
 
 
 def _class_qualifier(name: str) -> str:
@@ -463,7 +518,9 @@ def _class_qualifier(name: str) -> str:
 
     Splits at the last ``::`` outside template arguments and before any
     parameter list, so ``ATL::CComObject<CFoo>::AddRef`` gives
-    ``ATL::CComObject<CFoo>``.
+    ``ATL::CComObject<CFoo>``.  A return type, calling convention or access
+    specifier before the class (``void __cdecl CFoo::Bar(void)``) is dropped:
+    only the text after the last space outside template arguments is kept.
     """
     angle = 0
     split = -1
@@ -481,7 +538,19 @@ def _class_qualifier(name: str) -> str:
             index += 2
             continue
         index += 1
-    return name[:split].strip() if split > 0 else ""
+    if split <= 0:
+        return ""
+    prefix = name[:split].strip()
+    angle = 0
+    start = 0
+    for index, char in enumerate(prefix):
+        if char == "<":
+            angle += 1
+        elif char == ">":
+            angle = max(0, angle - 1)
+        elif char.isspace() and angle == 0:
+            start = index + 1
+    return prefix[start:]
 
 
 def _symbol_class(func: Any) -> str:
@@ -625,22 +694,29 @@ def coclass_payloads(bv: Any, threading_model: str, should_stop: StopCheck = Non
 
 
 def analyze_view(bv: Any, threading_model: str, should_stop: StopCheck = None, progress: Progress = None,
-                 only_coclass: Optional[str] = None) -> List[Report]:
+                 only_coclass: Optional[str] = None, view_notes: Optional[List[str]] = None) -> List[Report]:
     """Analyse every candidate coclass in ``bv`` (or only ``only_coclass``) and return a report for each.
 
     Any cap the collection hit (methods dropped at :data:`MAX_METHODS`, member
     accesses capped) is logged at warn level and appended to that coclass's
     report notes, so a large binary never yields a silently under-reported
-    result.
+    result.  A note about the whole view (functions left unscanned at
+    :data:`MAX_FUNCTIONS`) is appended to every report, unless the caller
+    passes a ``view_notes`` list: then it is added to that list instead, so the
+    caller can show it once, also when no coclass was found.
     """
     scan = _scan(bv, threading_model, should_stop, progress, only_coclass)
+    shared: Tuple[str, ...] = tuple(scan.view_notes)
+    if view_notes is not None:
+        view_notes.extend(shared)
+        shared = ()
     reports: List[Report] = []
     for payload in scan.payloads:
         report = analyze(payload)
         notes = tuple(scan.notes.get(payload["coclass"], ()))
         for note in notes:
             log_warn(f"{payload['coclass']}: {note}")
-        extra = tuple(scan.view_notes) + notes
+        extra = shared + notes
         if extra:
             report = replace(report, warnings=report.warnings + extra)
         reports.append(report)

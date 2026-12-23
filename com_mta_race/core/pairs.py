@@ -60,7 +60,7 @@ class RacePair:
     rmw: bool
     rationale: str
     address: Optional[int] = None
-    """Address of the first unprotected store that makes this pair race (None when unknown)."""
+    """Address of the first unprotected store with a known address that makes this pair race (None when none is known)."""
 
     @property
     def sort_key(self) -> Tuple:

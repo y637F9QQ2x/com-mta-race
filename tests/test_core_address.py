@@ -132,3 +132,15 @@ def test_fuzz_addresses_raise_only_parse_errors():
         for row in report.rows():
             assert "address" not in row or is_address(row["address"])
         assert isinstance(report.markdown(), str) and isinstance(report.plaintext(), str)
+
+
+def test_store_address_is_the_first_unprotected_store_with_a_known_address():
+    # Documents the semantics: an earlier unprotected store without an address is
+    # skipped, and a protected store's address is never used.
+    method = Method("M", (
+        MemberAccess(8, OP_STORE, dominated_by_lock=True, seq=0, address=0x1000),
+        MemberAccess(8, OP_STORE, seq=1),
+        MemberAccess(8, OP_STORE, seq=2, address=0x2000),
+        MemberAccess(8, OP_STORE, seq=3, address=0x3000),
+    ))
+    assert method_offset_use(method)[8].store_address == 0x2000

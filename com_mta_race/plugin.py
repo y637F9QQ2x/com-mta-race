@@ -19,7 +19,7 @@ from __future__ import annotations
 import functools
 import json
 import traceback
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import binaryninja as bn
 
@@ -126,14 +126,23 @@ def _needs_section(report: Any) -> bool:
     return bool(report.pairs or report.warnings or (not report.apartment.concurrent and report.rmw))
 
 
-def _combined_report(reports: List[Any], scope: str, note: str = "") -> str:
+def _quiet_verdict(report: Any) -> str:
+    """The ThreadingModel and verdict of a coclass without racing pairs, for the summary list."""
+    model = md_code(report.apartment.model.strip() or "(none registered)")
+    if report.apartment.concurrent:
+        return f"ThreadingModel {model}, MTA-concurrent, every conflicting member write is synchronised"
+    return f"ThreadingModel {model}, single-threaded apartment that COM serialises"
+
+
+def _combined_report(reports: List[Any], scope: str, note: str = "", full: bool = False) -> str:
     """One Markdown page for several coclasses.
 
     Coclasses with the most high-severity pairs come first (then the most
     pairs).  A coclass with nothing to show (no pairs, no notes, no noted
-    non-MTA read-modify-writes) is listed in one summary line instead of a full
-    section; any coclass that carries notes, such as a truncation note, keeps
-    its full section.
+    non-MTA read-modify-writes) is listed in a summary, grouped by its
+    ThreadingModel and verdict, instead of a full section; any coclass that
+    carries notes, such as a truncation note, keeps its full section.  With
+    ``full`` (the single-coclass command) every coclass gets its full section.
     """
     racing = [report for report in reports if report.pairs]
     lines = [
@@ -145,18 +154,22 @@ def _combined_report(reports: List[Any], scope: str, note: str = "") -> str:
     if note:
         lines.extend([f"**Note:** {note}", ""])
     shown = sorted(
-        (report for report in reports if _needs_section(report)),
+        (report for report in reports if full or _needs_section(report)),
         key=lambda report: (-report.high_severity, -report.race_count),
     )
-    quiet = [report for report in reports if not _needs_section(report)]
+    quiet = [report for report in reports if not full and not _needs_section(report)]
     for report in shown:
         lines.append(report.markdown())
         lines.append("")
     if quiet:
-        names = ", ".join(md_code(report.coclass) for report in quiet)
+        groups: Dict[str, List[Any]] = {}
+        for report in quiet:
+            groups.setdefault(_quiet_verdict(report), []).append(report)
         lines.append(f"## Coclasses without racing pairs ({len(quiet)})")
         lines.append("")
-        lines.append(names)
+        for verdict, members in groups.items():
+            names = ", ".join(md_code(report.coclass) for report in members)
+            lines.append(f"- {verdict}: {names}")
         lines.append("")
     return "\n".join(lines)
 
@@ -164,7 +177,7 @@ def _combined_report(reports: List[Any], scope: str, note: str = "") -> str:
 CANCELLED_NOTE = "the scan was cancelled; only the functions examined before cancellation are reported."
 
 
-def _run(bv: Any, scope: str, reports: List[Any], note: str = "") -> None:
+def _run(bv: Any, scope: str, reports: List[Any], note: str = "", full: bool = False) -> None:
     if note:
         adapter.log_warn(f"{scope}: {note}")
     if not reports:
@@ -175,7 +188,7 @@ def _run(bv: Any, scope: str, reports: List[Any], note: str = "") -> None:
         return
     for report in reports:
         adapter.log_info(report.plaintext())
-    _show(bv, f"{TITLE}: {scope}", _combined_report(reports, scope, note))
+    _show(bv, f"{TITLE}: {scope}", _combined_report(reports, scope, note, full))
 
 
 class _ScanTask(bn.BackgroundTaskThread):
@@ -194,13 +207,16 @@ class _ScanTask(bn.BackgroundTaskThread):
 
     def run(self) -> None:
         try:
+            view_notes: List[str] = []
             reports = adapter.analyze_view(
                 self.bv, self.model, should_stop=lambda: self.cancelled, progress=self._progress,
-                only_coclass=self.only_coclass,
+                only_coclass=self.only_coclass, view_notes=view_notes,
             )
-            note = CANCELLED_NOTE if self.cancelled else ""
+            notes = list(view_notes) + ([CANCELLED_NOTE] if self.cancelled else [])
+            note = "; ".join(notes)
+            full = self.only_coclass is not None
             self.reports = reports
-            bn.execute_on_main_thread(lambda: _run(self.bv, self.scope, reports, note))
+            bn.execute_on_main_thread(lambda: _run(self.bv, self.scope, reports, note, full))
         except ComMtaRaceError as exc:
             bn.execute_on_main_thread(lambda exc=exc: _error(f"{TITLE}: {exc}"))
         except Exception as exc:
