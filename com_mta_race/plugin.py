@@ -8,7 +8,8 @@ Two commands drive the same analysis:
 
 Both ask which apartment (ThreadingModel) to assume, defaulting to the setting,
 because the registered model is not always recoverable from a stripped binary;
-on the orchestrator path the research workflow supplies the registered value.
+a headless caller (for example bn-orchestrator-mcp) can pass the registered
+value in the analysis data instead.
 The scan itself runs in a cancellable background task with progress text, and
 the report is shown on the main thread when it finishes.
 :func:`register` is idempotent; the package entry point calls it once.

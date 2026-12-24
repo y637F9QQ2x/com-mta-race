@@ -693,8 +693,8 @@ def coclass_payloads(bv: Any, threading_model: str, should_stop: StopCheck = Non
     """One ``bn_analysis`` payload per candidate coclass found in ``bv``.
 
     ``threading_model`` is the apartment model to assume for every coclass (the
-    user supplies it; the research workflow supplies the registered value on the
-    orchestrator path).
+    user picks it in the prompt or the setting; a headless caller can pass the
+    registered value instead).
     """
     return _scan(bv, threading_model, should_stop).payloads
 

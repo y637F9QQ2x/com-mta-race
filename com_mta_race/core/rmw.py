@@ -4,8 +4,8 @@ A read-modify-write (RMW) on ``this + offset`` is a load of that member
 followed, later in the method, by a store to the same member: the method reads
 the shared field, computes from it, and writes it back.  When two MTA threads
 run such a method concurrently and nothing serialises the read and the write,
-their updates interleave and one is lost, which is the core of the COMRace
-shape.
+their updates can interleave and one can be lost, which is the core of the
+COMRace shape.
 
 This module summarises, per method and per offset, what the method does to each
 member: whether it reads it, writes it, performs an unprotected write (see

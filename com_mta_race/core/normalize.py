@@ -1,7 +1,7 @@
 """Turn an untrusted analysis payload into a validated :class:`~.model.Coclass`.
 
-The payload is the ``bn_analysis`` data the caller supplies (the research
-workflow's Binary Ninja MCP, or the plugin's own adapter):
+The payload is the ``bn_analysis`` data the caller supplies (bn-orchestrator-mcp,
+or the plugin's own adapter):
 
 .. code-block:: python
 
@@ -20,13 +20,12 @@ workflow's Binary Ninja MCP, or the plugin's own adapter):
       ],
     }
 
-The normaliser is deliberate about what is fatal and what is tolerated.  A
-payload that is not a mapping, a ``methods`` that is not a list, or a
-``threading_model`` that is not a string raises :class:`ParseError`: those are
-the caller using the tool wrongly.  A single malformed method or member is
-skipped rather than failing the whole analysis, because real exported data has
-gaps.  Work is bounded by what is *examined*, not by what is kept: at most
-:data:`~.model.MAX_METHODS` method entries and
+Three shape errors are fatal.  A payload that is not a mapping, a ``methods``
+that is not a list, or a ``threading_model`` that is not a string raises
+:class:`ParseError`: those are the caller using the tool wrongly.  A single
+malformed method or member is skipped rather than failing the whole analysis,
+because real exported data has gaps.  Work is bounded by what is *examined*,
+not by what is kept: at most :data:`~.model.MAX_METHODS` method entries and
 :data:`~.model.MAX_MEMBERS_PER_METHOD` member entries per method are read,
 whatever their contents, so neither an oversized nor an all-invalid list can
 drive unbounded iteration.  Entries beyond those limits are reported as "at
