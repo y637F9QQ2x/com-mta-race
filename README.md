@@ -1,21 +1,23 @@
 # COM MTA Shared-State Race Finder
 
-Rank the COM coclass methods that can race on shared object state when the
-object runs in the multithreaded apartment (MTA).
+COM MTA Shared-State Race Finder reads the High Level IL of the open binary
+and ranks the COM coclass method pairs that can race on shared `this + offset`
+state when the object runs in the multithreaded apartment (MTA).
 
 A COM coclass whose registered `ThreadingModel` is `Both`, `Free` or `Neutral`
 can be entered on several MTA threads at once. When two such methods (or the
 same method on two threads) read and write the same `this + offset` member
-without synchronisation, their updates interleave and one is lost. This
-extension keys the analysis to the apartment model, tells loads from stores over
-the supplied High Level IL, clears writes that a lock or an interlocked
-operation dominates, and ranks the conflicting method pairs. This is the
-"COMRace" shape described by Gu et al. (USENIX Security 2022).
+without synchronisation, their updates can interleave and one can be lost. The
+extension keys the analysis to the apartment model, tells loads from stores in
+each method, clears writes that a lock or an interlocked operation dominates,
+and ranks the conflicting pairs. This is the "COMRace" shape described by Gu
+et al. (USENIX Security 2022).
 
-The analysis core is pure Python and takes structured analysis data (the
+The analysis core is pure Python. It takes structured analysis data (the
 coclass's methods, their member loads and stores, and whether a lock dominates
-each access), so the same core runs inside Binary Ninja and headless from an
-orchestrator that supplies the data.
+each access), so the same core runs inside Binary Ninja and headless from a
+caller that supplies the data, such as
+[bn-orchestrator-mcp](https://github.com/y637F9QQ2x/bn-orchestrator-mcp).
 
 ## Installation
 
@@ -79,9 +81,9 @@ is flagged in the report.
   `CComObjectRootEx<CComMultiThreadModel>::Lock`/`Unlock`,
   `_Mtx_lock`/`_Mtx_unlock` and `std::mutex::lock`/`unlock` count as
   exclusive locks; other wrappers do not. A lock taken across a branch, a lock
-  held in a callee, and `WaitFor*` waits are not modelled here. Precise
-  dominance (from a dominator tree) is used when it is supplied through the
-  analysis data on the orchestrator path.
+  held in a callee, and `WaitFor*` waits are not modelled here. A headless
+  caller can supply precise dominance (from a dominator tree) instead, in the
+  `dominated_by_lock` field of each access in the analysis data.
 - The registered `ThreadingModel` is assumed from the setting or the prompt when
   it is not supplied; a misread model changes whether a coclass is reported.
 - Only direct `this->member` accesses are counted; a member reached through an
@@ -133,11 +135,12 @@ Google, or the authors of the projects above.
 
 ## Development
 
-Run the tests the way CI does, under each of Python 3.10 to 3.13:
+Run the tests as `.github/workflows/ci.yml` defines them, under each of Python
+3.10 to 3.13:
 
 ```
 python -m pip install pytest "coverage[toml]"
-python -m coverage run -m pytest tests/
+python -m coverage run -m pytest tests/ -v
 python -m coverage report
 ```
 
@@ -151,8 +154,8 @@ Opt-in test variables (all off by default):
 
 ## License
 
-MIT. Third-party material used only for development and testing, each with its
-notice:
+Third-party material is used only for development and testing, and each item
+carries its notice:
 
 - `.github/workflows/release.yml` is Vector 35's `Vector35/sample_plugin`
   release workflow, copied unmodified; see `.github/PROVENANCE.md`.
