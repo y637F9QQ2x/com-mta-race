@@ -10,7 +10,7 @@ log messages, prompts, forms, message boxes) so tests can assert on it, and
 
 High Level IL is modelled by :class:`FakeHLILInstruction` (an operation, named operands
 and the scalar fields the plugin reads) and :class:`FakeHLILFunction`; build trees with
-``tests/hlil_builder.py``.  Types cover integers, pointers, enumerations (with
+``tests/ilbuild.py``.  Types cover integers, pointers, enumerations (with
 builders, named references and Binary Ninja's member value conversion) and changes to
 views and functions go through an undo journal like the real undo actions.
 
@@ -1004,7 +1004,7 @@ class FakeHLILInstruction:
     Operands are ``(name, value, type name)`` like the real ``detailed_operands``; they
     are also available as attributes (``instr.condition``).  ``parent`` is the
     instruction this one is an operand of (None for a function's root), set when the
-    tree is attached to a function (see ``tests/hlil_builder.py``).
+    tree is attached to a function (see ``tests/ilbuild.py``).
     """
 
     def __init__(
