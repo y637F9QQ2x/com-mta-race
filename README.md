@@ -1,16 +1,24 @@
 # COM MTA Shared-State Race Finder
 
 COM MTA Shared-State Race Finder reads the High Level IL of the open binary
-and ranks the COM coclass method pairs that can race on shared `this + offset`
-state when the object runs in the multithreaded apartment (MTA).
+and lists candidate pairs of methods that access the same `this + offset`
+member, where at least one side writes it outside a recognised lock, for
+classes assumed to run in the multithreaded apartment (MTA). It is an
+inventory for manual review: a listed pair is not a proven race, and on the
+real COM servers it was tried on, the pairs at the top of the report were not
+worth following up (see Limitations).
 
 A COM coclass whose registered `ThreadingModel` is `Both`, `Free` or `Neutral`
-can be entered on several MTA threads at once. When two such methods (or the
-same method on two threads) read and write the same `this + offset` member
-without synchronisation, their updates can interleave and one can be lost. The
-extension keys the analysis to the apartment model, tells loads from stores in
-each method, clears writes that a lock or an interlocked operation dominates,
-and ranks the conflicting pairs. This is the "COMRace" shape described by Gu
+can be entered on several MTA threads at once, so two of its methods (or one
+method on two threads) that read and write the same member without
+synchronisation are worth a closer look. The extension keys the listing to the
+assumed apartment model, tells loads from stores in each method, leaves out a
+write made under a recognised exclusive lock call or passed to a call whose
+name says it is interlocked, leaves out constructors and destructors, and
+orders the remaining pairs by a severity heuristic. It does not check that a
+class is a registered coclass, and it does not recognise LOCK-prefixed
+interlocked instructions that Binary Ninja shows as plain arithmetic, so such
+writes are still listed. The pair shape follows "COMRace" as described by Gu
 et al. (USENIX Security 2022).
 
 The analysis core is pure Python. It takes structured analysis data (the
@@ -43,10 +51,15 @@ The commands are under `Plugins > COM MTA Race Finder`:
   function's `this` pointer.
 
 Both commands ask which `ThreadingModel` to assume for the coclasses, because a
-stripped binary does not always carry the registration. The result is a ranked
-report of the racing method pairs, each with the shared offset, the conflict
+stripped binary does not always carry the registration. The result is an
+ordered report of the candidate pairs (the report calls them racing pairs;
+each is a candidate to review, not a confirmed race), each with the offset, the conflict
 kind (write-write or read-write), whether it forms a read-modify-write and,
-when known, the address of the unsynchronised store. Coclasses with the most
+when known, the address of the unsynchronised store. Write-write and
+read-modify-write pairs are rated high and other read-write pairs medium;
+within a coclass the pairs are ordered by severity and then by offset, so a
+read-modify-write pair is not necessarily listed before other high pairs.
+Coclasses with the most
 high-severity pairs are listed first; coclasses with nothing to report are
 named in one summary line at the end.
 
@@ -59,19 +72,33 @@ Settings are under `Settings > COM MTA Race Finder`.
 | `com_mta_race.defaultThreadingModel` | Assumed ThreadingModel |
 
 `com_mta_race.defaultThreadingModel` is the apartment model assumed when the
-registered one is not supplied: `Both`, `Free` and `Neutral` can race in the
-MTA, while `Apartment` and `Main` are serialised by COM and are not reported.
-`Unknown` (or any unrecognised model) is treated as able to race in the MTA and
-is flagged in the report.
+registered one is not supplied: `Both`, `Free` and `Neutral` are treated as
+able to run concurrently in the MTA, while `Apartment` and `Main` are
+serialised by COM and are not reported. `Unknown` (or any unrecognised model)
+is treated as able to run concurrently in the MTA and is flagged in the report.
 
 ## Limitations
 
-- The plugin reports a candidate, not a proven race. Confirm a finding by
-  reading the methods and, where possible, with dynamic analysis.
+- The plugin lists candidates for review. It does not prove that a race
+  exists, that two threads can reach the pair at the same time, or that a
+  listed pair has any security impact. Check each pair by reading the methods
+  and, where possible, with dynamic analysis.
 - A function is treated as a method when its first parameter is a pointer; this
   groups by the pointer type's name, so interfaces sharing an object layout are
   grouped together and non-method functions with a leading pointer parameter can
-  appear. Give the `this` parameter a real type for the best grouping.
+  appear. A group is not checked to be a registered COM coclass: in Binary
+  Ninja on one COM server, 60 groups were reported, and most were not coclasses
+  (`type_info`, `std::bad_alloc`, `CONTEXT`, `int32_t`, lambdas and `wil`
+  library internals), each with the same assumed `ThreadingModel`. Give the
+  `this` parameter a real type for the best grouping.
+- Interlocked writes are recognised only as arguments of a call whose name
+  contains `Interlocked`. A LOCK-prefixed instruction (`lock inc`,
+  `lock xadd`, as compiled for `InterlockedIncrement` and reference counts)
+  that Binary Ninja's High Level IL shows as plain arithmetic on the member is
+  not recognised, so such writes are listed as unprotected. In Binary Ninja on
+  one COM server, all 8 such reference-count sites (`AddRef` / `Release`) were
+  listed. Do not rely on the listing to clear interlocked writes. A headless
+  caller can mark such an access with the `atomic` field in the analysis data.
 - Lock dominance in the in-view analysis is a bounded heuristic: a stack of held
   locks over the High Level IL, pushed by `(Try)EnterCriticalSection` /
   `AcquireSRWLock*` and popped by their release calls. A shared (reader)
@@ -84,6 +111,28 @@ is flagged in the report.
   held in a callee, and `WaitFor*` waits are not modelled here. A headless
   caller can supply precise dominance (from a dominator tree) instead, in the
   `dominated_by_lock` field of each access in the analysis data.
+- Constructors and destructors are left out of the pairing, recognised by
+  name only: an MSVC mangled constructor or destructor (`??0`, `??1`, `??_D`,
+  `??_E`, `??_G`), a demangled `~Name`, a compiler `deleting destructor'`, or a
+  method named like its own class (`CFoo::CFoo`). The reason is that a COM
+  object is not reachable from another thread while it is being built or after
+  its last reference is released. A constructor or destructor without such a
+  name (`sub_...` in a stripped binary) is still paired, and one that does
+  publish `this` early is no longer listed.
+- Value-type helpers (string, buffer and error classes) are not told apart from
+  methods that can run on several MTA threads at once, and every method that
+  writes a member unprotected is also listed against itself (a reflexive pair).
+  Before constructors and destructors were left out, the top of the ranking on
+  real COM servers (with a public PDB, so methods are grouped by class name)
+  was taken up by such rows (for example `std::basic_string`,
+  `wil::ResultException` and constructor self-pairs), none worth following up.
+  This has not been measured again since. Expect to filter the report by hand.
+- A method name longer than 1,024 characters (common for WRL and WinRT
+  template names) is shown as `method_<index>` with a warning, so its rows can
+  no longer be matched to the method by name.
+- Lock release is recognised by the callee name, so a callee whose name only
+  mentions a release function (for example as a parameter type in a mangled
+  name) may be taken as a release; this has not been checked in Binary Ninja.
 - The registered `ThreadingModel` is assumed from the setting or the prompt when
   it is not supplied; a misread model changes whether a coclass is reported.
 - Only direct `this->member` accesses are counted; a member reached through an
@@ -125,9 +174,9 @@ here and claims nothing as first or only.
   fuzzing.
 
 This extension combines `ThreadingModel` gating, load/store and
-read-modify-write discrimination, lock and interlocked dominance, and ranking of
-conflicting method pairs in a Binary Ninja extension with a pure core that can
-also run headless.
+read-modify-write discrimination, name-based lock and interlocked-call
+clearing, and an ordered listing of candidate method pairs in a Binary Ninja
+extension with a pure core that can also run headless.
 No code from these projects is used; this implementation follows the public COM
 in-process-server threading documentation and Binary Ninja's documented IL and
 dominator APIs. This extension is not affiliated with or endorsed by Vector 35,

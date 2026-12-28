@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from com_mta_race.core.apartment import classify_threading_model
 from com_mta_race.core import pairs as pairs_module
 from com_mta_race.core.model import OP_LOAD, OP_STORE, Coclass, MemberAccess, Method
@@ -169,3 +171,73 @@ def test_two_pass_ranking_matches_every_conflicting_pair():
     assert keys == sorted([("A", "A"), ("B", "B"), ("A", "B"), ("A", "C"), ("A", "D"), ("B", "C"), ("B", "D")])
     severity = {(p.method_a, p.method_b): p.severity for p in ranked.pairs}
     assert severity[("A", "C")] == SEVERITY_HIGH and severity[("B", "C")] == SEVERITY_MEDIUM
+
+
+def test_constructor_and_destructor_writes_are_not_paired():
+    # The vtable pointer at this+0x0 and the members the constructor sets up are
+    # written while no other thread can reach the object (and again once the
+    # last reference is gone), so neither the reflexive self-pairs nor the pairs
+    # with the real methods may be reported.
+    ctor = _m("CFoo::CFoo", MemberAccess(0, OP_STORE, seq=0), MemberAccess(8, OP_STORE, seq=1))
+    dtor = _m("CFoo::~CFoo", MemberAccess(0, OP_STORE, seq=0), MemberAccess(8, OP_STORE, seq=1))
+    deleting = _m("CFoo::`vector deleting destructor'", MemberAccess(0, OP_STORE, seq=0))
+    mangled = _m("??1CFoo@@QEAA@XZ", MemberAccess(8, OP_STORE, seq=0))
+    reader = _m("CFoo::Get", MemberAccess(0, OP_LOAD, seq=0), MemberAccess(8, OP_LOAD, seq=1))
+    ranked = rank_pairs(_coclass(ctor, dtor, deleting, mangled, reader), CONCURRENT)
+    assert ranked.pairs == ()
+    assert ranked.warnings == ()
+
+
+def test_lifetime_methods_do_not_hide_a_real_method_race():
+    ctor = _m("CFoo::CFoo", MemberAccess(8, OP_STORE, seq=0))
+    bump = _m("CFoo::Bump", MemberAccess(8, OP_LOAD, seq=0), MemberAccess(8, OP_STORE, seq=1))
+    get = _m("CFoo::Get", MemberAccess(8, OP_LOAD, seq=0))
+    ranked = rank_pairs(_coclass(ctor, bump, get), CONCURRENT)
+    assert [(p.method_a, p.method_b, p.reflexive) for p in ranked.pairs] == [
+        ("CFoo::Bump", "CFoo::Bump", True),
+        ("CFoo::Bump", "CFoo::Get", False),
+    ]
+
+
+@pytest.mark.parametrize("name", [
+    "CFoo::CFoo",
+    "CFoo::~CFoo",
+    "ns::CFoo<int>::CFoo",
+    "ns::CFoo<int>::CFoo<int>",
+    "public: __cdecl ns::CFoo::CFoo(void)",
+    "public: virtual __cdecl CFoo::~CFoo(void)",
+    "std::wstring::wstring",
+    "std::wstring::~basic_string<wchar_t,struct std::char_traits<wchar_t>,class std::allocator<wchar_t> >",
+    "type_info::`scalar deleting destructor'",
+    "`anonymous namespace'::CFoo::CFoo",
+    "??0CFoo@@QEAA@XZ",
+    "??1?$Array@K@@QEAA@XZ",
+    "??_GCFoo@@UEAAPEAXI@Z",
+    "??_ECFoo@@UEAAPEAXI@Z",
+    "??_DCFoo@@QEAAXXZ",
+])
+def test_is_lifetime_method_recognises_constructors_and_destructors(name):
+    assert pairs_module.is_lifetime_method(name) is True
+
+
+@pytest.mark.parametrize("name", [
+    "",
+    None,
+    "CFoo",
+    "~CFoo",
+    "Release",
+    "sub_1800010a0",
+    "CFoo::Release",
+    "CFoo::CFooHelper",
+    "CFoo<int>::Get",
+    "ns::CFoo::operator=",
+    "wil::details::GetContextAndNotifyFailure",
+    "`anonymous namespace'::CFoo::Bar",
+    "CFoo::Get(class CFoo::CFoo)",
+    "::CFoo",
+    "CFoo::",
+    "?Release@CFoo@@UEAAKXZ",
+    "?? 0",
+])
+def test_is_lifetime_method_rejects_other_names(name):
+    assert pairs_module.is_lifetime_method(name) is False

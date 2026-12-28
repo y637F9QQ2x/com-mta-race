@@ -64,7 +64,7 @@ def test_type_api_and_platforms(manifest):
 def test_descriptions(manifest):
     from com_mta_race.plugin import COMMANDS, SETTINGS
 
-    assert manifest["description"] == "Rank thread-unsafe method pairs of a COM coclass"
+    assert manifest["description"] == "Candidate shared-state method pairs in COM classes"
     assert 0 < len(manifest["description"]) <= 50
     long = manifest["longdescription"]
     assert len(long) >= 100

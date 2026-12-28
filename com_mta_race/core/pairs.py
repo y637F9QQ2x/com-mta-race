@@ -7,7 +7,12 @@ member offset where at least one side performs an unprotected write (see
 state.
 
 A pair can be two different methods or one method paired with itself (the same
-method invoked on two threads at once).  Severity ranks write-write conflicts
+method invoked on two threads at once).  Constructors and destructors (by the
+C++ naming rule, see :func:`is_lifetime_method`) are not paired: a COM object
+is not reachable from another thread while it is being built, nor once its
+last reference is gone and it is being torn down, so their member writes
+(the vtable pointer at ``this+0x0`` among them) cannot race a method on
+another MTA thread.  Severity ranks write-write conflicts
 and read-modify-write lost updates above a read racing a write.  Work is
 bounded: the number of methods considered per offset and the total pairs
 emitted are capped, and any cap reports "at least N" rather than dropping data
@@ -33,8 +38,89 @@ __all__ = (
     "SEVERITY_LOW",
     "SEVERITY_MEDIUM",
     "RankedPairs",
+    "is_lifetime_method",
     "rank_pairs",
 )
+
+#: MSVC mangled-name prefixes of a constructor (``??0``), destructor (``??1``),
+#: vbase destructor (``??_D``), vector deleting destructor (``??_E``) and scalar
+#: deleting destructor (``??_G``).
+_MANGLED_LIFETIME_PREFIXES = ("??0", "??1", "??_D", "??_E", "??_G")
+
+
+def _split_last_scope(name: str) -> Tuple[str, str]:
+    """``(qualifier, last component)`` of a demangled name, split at the last ``::``.
+
+    Only ``::`` outside template arguments, outside MSVC quoted scopes
+    (```anonymous namespace'``) and before any parameter list counts.  A name
+    without such a ``::`` gives ``("", name)``.
+    """
+    angle = 0
+    quote = 0
+    split = -1
+    end = len(name)
+    index = 0
+    while index < len(name):
+        char = name[index]
+        if char == "<":
+            angle += 1
+        elif char == ">":
+            angle = max(0, angle - 1)
+        elif char == "`":
+            quote += 1
+        elif char == "'" and quote:
+            quote -= 1
+        elif char == "(" and angle == 0 and quote == 0:
+            end = index
+            break
+        elif char == ":" and angle == 0 and quote == 0 and name.startswith("::", index):
+            split = index
+            index += 2
+            continue
+        index += 1
+    if split <= 0:
+        return "", name[:end].strip()
+    return name[:split], name[split + 2:end].strip()
+
+
+def _bare(component: str) -> str:
+    """``component`` without template arguments or a leading return type / calling convention."""
+    angle = 0
+    kept = []
+    for char in component:
+        if char == "<":
+            angle += 1
+        elif char == ">":
+            angle = max(0, angle - 1)
+        elif angle == 0:
+            kept.append(char)
+    words = "".join(kept).split()
+    return words[-1] if words else ""
+
+
+def is_lifetime_method(name: str) -> bool:
+    """True when ``name`` is a C++ constructor or destructor.
+
+    Decided by the language's naming rule, not by a list of classes: an MSVC
+    mangled ctor/dtor prefix (``??0``, ``??1``, ``??_D``, ``??_E``, ``??_G``),
+    a demangled last component that starts with ``~`` or is a compiler
+    ``deleting destructor'``, or a last component equal to its class's own
+    name (``CFoo::CFoo``, ``ns::CFoo<int>::CFoo``).  An unqualified name
+    (``sub_1800010a0``, ``Release``) is never one.
+    """
+    if not isinstance(name, str) or not name:
+        return False
+    text = name.strip()
+    if text.startswith(_MANGLED_LIFETIME_PREFIXES):
+        return True
+    qualifier, last = _split_last_scope(text)
+    if not qualifier or not last:
+        return False
+    if last.startswith("~") or last.endswith("deleting destructor'"):
+        return True
+    _, owner = _split_last_scope(qualifier)
+    method = _bare(last)
+    return bool(method) and method == _bare(owner)
 
 SEVERITY_HIGH = "high"
 SEVERITY_MEDIUM = "medium"
@@ -146,7 +232,9 @@ def rank_pairs(coclass: Coclass, apartment: Apartment) -> RankedPairs:
         return RankedPairs((), ())
     uses = [(method.name, method_offset_use(method)) for method in coclass.methods]
     by_offset: Dict[int, List[Tuple[int, OffsetUse]]] = {}
-    for index, (_, use_map) in enumerate(uses):
+    for index, (name, use_map) in enumerate(uses):
+        if is_lifetime_method(name):
+            continue  # not reachable from another thread while it runs (see the module docstring)
         for offset, use in use_map.items():
             by_offset.setdefault(offset, []).append((index, use))
     warnings: List[str] = []
